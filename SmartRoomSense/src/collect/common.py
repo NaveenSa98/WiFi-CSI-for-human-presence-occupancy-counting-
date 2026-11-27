@@ -23,8 +23,15 @@ NUMERIC_COLUMNS = [c for c in FIRMWARE_COLUMNS if c not in ("type", "mac", "data
 LEN_INDEX = FIRMWARE_COLUMNS.index("len")
 
 # Frozen router values. Changing any of these (router, channel, width) means a new dataset version.
-ROUTER_BSSID = "6c:14:6e:2c:71:4c"
-ROUTER_CHANNEL = 2
+# Keep ONE router block active. Each room is checked against its own router (use `check --auto` otherwise).
+
+# Room A: SLT router, channel 1 (all 60 real Room A blocks were recorded with these)
+# ROUTER_BSSID = "6c:14:6e:2c:71:4c"
+# ROUTER_CHANNEL = 1
+
+# Room B: HRJRR router. Set the channel to the one fixed in the router's admin page (not Auto).
+ROUTER_BSSID = "d8:d8:66:4f:2d:c7"
+ROUTER_CHANNEL = 10
 EXPECTED_LEN = 128
 N_POSITIONS = EXPECTED_LEN // 2  # 64 subcarrier positions (imag, real pairs)
 
