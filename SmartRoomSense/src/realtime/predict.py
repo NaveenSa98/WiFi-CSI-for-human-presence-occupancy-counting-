@@ -18,6 +18,7 @@ import scipy
 import sklearn
 
 from src.realtime.features import FEATURE_NAMES
+from src.realtime.calibration import CAL_FEATURE
 
 
 CONFIG_FILE = "model_config.json"
@@ -49,8 +50,8 @@ def _column_of(model: Any, label: int, name: str) -> int:
     return classes.index(label)
 
 
-def _check_features(model: Any, expected: list[str], name: str) -> None:
-    unknown = [f for f in expected if f not in FEATURE_NAMES]
+def _check_features(model: Any, expected: list[str], name: str, known: tuple[str, ...]) -> None:
+    unknown = [f for f in expected if f not in known]
     if unknown:
         raise ModelConfigError(f"{name} features not computed by features.py: {unknown}")
     trained = [str(f) for f in getattr(model, "feature_names_in_", [])]
@@ -75,13 +76,23 @@ class OccupancyModel:
         except (OSError, KeyError, json.JSONDecodeError) as exc:
             raise ModelConfigError(f"cannot load models from {model_dir}: {exc!r}") from exc
 
-        _check_features(self._presence, self.presence_features, "presence")
-        _check_features(self._count, self.count_features, "count")
+        known = FEATURE_NAMES
+        if "calibration" in self.config:
+            if self.config["calibration"].get("feature") != CAL_FEATURE:
+                raise ModelConfigError(f"calibration feature must be {CAL_FEATURE!r}")
+            known = FEATURE_NAMES + (CAL_FEATURE,)
+        _check_features(self._presence, self.presence_features, "presence", known)
+        _check_features(self._count, self.count_features, "count", known)
         self._occupied_col = _column_of(self._presence, 1, "presence")
         self.count_classes = [int(c) for c in self._count.classes_]
         if not 0.0 < self.threshold < 1.0:
             raise ModelConfigError(f"presence threshold must be between 0 and 1, got {self.threshold}")
         self._warn_on_version_change()
+
+    @property
+    def needs_baseline(self) -> bool:
+        """True if the models use the calibration feature, so every window needs a Baseline."""
+        return CAL_FEATURE in self.presence_features + self.count_features
 
     def _warn_on_version_change(self) -> None:
         """Different library versions can change predictions slightly; say so, do not fail."""
