@@ -1,0 +1,121 @@
+"""Load the saved Room A models and turn window features into presence and count predictions.
+"""
+
+from __future__ import annotations
+
+import json
+import warnings
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import joblib
+import lightgbm
+import numpy as np
+import pandas as pd
+import scipy
+import sklearn
+
+from src.realtime.features import FEATURE_NAMES
+
+
+CONFIG_FILE = "model_config.json"
+
+class ModelConfigError(ValueError):
+    """The model folder is incomplete or does not match the real-time features."""
+
+
+@dataclass(frozen=True)
+class Prediction:
+    """Model outputs for one window.
+
+    p_occupied:  LightGBM probability that someone is in the room.
+    occupied:    p_occupied >= the saved threshold.
+    count:       random-forest class with the highest probability (0, 1 or 2 people).
+    count_proba: probability of 0, 1 and 2 people, in that order.
+    """
+
+    p_occupied: float
+    occupied: bool
+    count: int
+    count_proba: tuple[float, ...]
+
+
+def _column_of(model: Any, label: int, name: str) -> int:
+    classes = list(model.classes_)
+    if label not in classes:
+        raise ModelConfigError(f"{name} model has classes {classes}, expected class {label}")
+    return classes.index(label)
+
+
+def _check_features(model: Any, expected: list[str], name: str) -> None:
+    unknown = [f for f in expected if f not in FEATURE_NAMES]
+    if unknown:
+        raise ModelConfigError(f"{name} features not computed by features.py: {unknown}")
+    trained = [str(f) for f in getattr(model, "feature_names_in_", [])]
+    if trained != expected:
+        raise ModelConfigError(f"{name} model was trained on {trained}, config says {expected}")
+
+
+class OccupancyModel:
+    """Presence (LightGBM) + count (random forest) models, as saved in one model folder."""
+
+    def __init__(self, model_dir: str | Path) -> None:
+        model_dir = Path(model_dir)
+        try:
+            with (model_dir / CONFIG_FILE).open() as f:
+                self.config: dict[str, Any] = json.load(f)
+            presence, count = self.config["presence"], self.config["count"]
+            self.presence_features: list[str] = list(presence["features"])
+            self.count_features: list[str] = list(count["features"])
+            self.threshold = float(presence["threshold"])
+            self._presence = joblib.load(model_dir / presence["model_file"])
+            self._count = joblib.load(model_dir / count["model_file"])
+        except (OSError, KeyError, json.JSONDecodeError) as exc:
+            raise ModelConfigError(f"cannot load models from {model_dir}: {exc!r}") from exc
+
+        _check_features(self._presence, self.presence_features, "presence")
+        _check_features(self._count, self.count_features, "count")
+        self._occupied_col = _column_of(self._presence, 1, "presence")
+        self.count_classes = [int(c) for c in self._count.classes_]
+        if not 0.0 < self.threshold < 1.0:
+            raise ModelConfigError(f"presence threshold must be between 0 and 1, got {self.threshold}")
+        self._warn_on_version_change()
+
+    def _warn_on_version_change(self) -> None:
+        """Different library versions can change predictions slightly; say so, do not fail."""
+        saved = self.config.get("versions", {})
+        now = {"python_lightgbm": lightgbm.__version__, "scikit_learn": sklearn.__version__,
+               "scipy": scipy.__version__, "numpy": np.__version__}
+        changed = {k: (saved[k], v) for k, v in now.items() if k in saved and saved[k] != v}
+        if changed:
+            warnings.warn(f"library versions differ from training (saved, now): {changed}", stacklevel=3)
+
+    def predict(self, features: Mapping[str, float]) -> Prediction:
+        """Features of one window (``features.window_features``) -> Prediction."""
+        return self.predict_many([features])[0]
+
+    def predict_many(self, rows: Sequence[Mapping[str, float]]) -> list[Prediction]:
+        """Features of several windows -> one Prediction each (faster than one call per window)."""
+        if not rows:
+            return []
+        table = pd.DataFrame(list(rows))
+        missing = sorted(set(self.presence_features + self.count_features) - set(table.columns))
+        if missing:
+            raise KeyError(f"missing features: {missing}")
+        values = table[self.presence_features + self.count_features].to_numpy(dtype=np.float64)
+        if not np.isfinite(values).all():
+            raise ValueError("features contain NaN or infinite values")
+
+        p_occupied = self._presence.predict_proba(table[self.presence_features])[:, self._occupied_col]
+        count_proba = self._count.predict_proba(table[self.count_features])
+        return [
+            Prediction(
+                p_occupied=float(p),
+                occupied=bool(p >= self.threshold),
+                count=self.count_classes[int(np.argmax(cp))],
+                count_proba=tuple(float(v) for v in cp),
+            )
+            for p, cp in zip(p_occupied, count_proba)
+        ]
