@@ -8,3 +8,4 @@ tensorflow
 jupyter 
 ipykernel
 lightgbm
+mlflow
