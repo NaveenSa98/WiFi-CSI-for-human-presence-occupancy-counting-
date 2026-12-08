@@ -1,0 +1,1 @@
+"""Real-time inference pipeline: CSI packets -> features -> occupancy decision."""
