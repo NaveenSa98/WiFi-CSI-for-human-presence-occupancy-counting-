@@ -1,4 +1,9 @@
-"""Load the saved Room A models and turn window features into presence and count predictions.
+"""Load a saved model folder and turn window features into presence and count predictions.
+
+Two kinds of folder:
+- ``models/roomA``: the base Room A models; presence and count are predicted independently.
+- an adapted folder from ``calibration.save_adapted_model``: the models also use f_calc_decorr against the
+  saved baseline, and count follows presence (0 when presence says empty, otherwise the more likely of 1 and 2).
 """
 
 from __future__ import annotations
@@ -17,8 +22,8 @@ import pandas as pd
 import scipy
 import sklearn
 
-from src.realtime.features import FEATURE_NAMES
-from src.realtime.calibration import CAL_FEATURE
+from src.realtime.calibration import CAL_FEATURE, load_baseline
+from src.realtime.features import FEATURE_NAMES, window_features
 
 
 CONFIG_FILE = "model_config.json"
@@ -33,8 +38,9 @@ class Prediction:
 
     p_occupied:  LightGBM probability that someone is in the room.
     occupied:    p_occupied >= the saved threshold.
-    count:       random-forest class with the highest probability (0, 1 or 2 people).
-    count_proba: probability of 0, 1 and 2 people, in that order.
+    count:       0, 1 or 2 people. Base models: the random-forest class with the highest probability.
+                 Count follows presence: 0 if not occupied, else the more likely of 1 and 2.
+    count_proba: random-forest probability of 0, 1 and 2 people, in that order.
     """
 
     p_occupied: float
@@ -71,9 +77,11 @@ class OccupancyModel:
             self.presence_features: list[str] = list(presence["features"])
             self.count_features: list[str] = list(count["features"])
             self.threshold = float(presence["threshold"])
+            self.follows_presence = bool(count.get("follows_presence", False))
             self._presence = joblib.load(model_dir / presence["model_file"])
             self._count = joblib.load(model_dir / count["model_file"])
-        except (OSError, KeyError, json.JSONDecodeError) as exc:
+            self.baseline = load_baseline(model_dir, self.config)
+        except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
             raise ModelConfigError(f"cannot load models from {model_dir}: {exc!r}") from exc
 
         known = FEATURE_NAMES
@@ -85,6 +93,9 @@ class OccupancyModel:
         _check_features(self._count, self.count_features, "count", known)
         self._occupied_col = _column_of(self._presence, 1, "presence")
         self.count_classes = [int(c) for c in self._count.classes_]
+        if self.follows_presence:
+            self._one_col = _column_of(self._count, 1, "count")
+            self._two_col = _column_of(self._count, 2, "count")
         if not 0.0 < self.threshold < 1.0:
             raise ModelConfigError(f"presence threshold must be between 0 and 1, got {self.threshold}")
         self._warn_on_version_change()
@@ -93,6 +104,18 @@ class OccupancyModel:
     def needs_baseline(self) -> bool:
         """True if the models use the calibration feature, so every window needs a Baseline."""
         return CAL_FEATURE in self.presence_features + self.count_features
+
+    def features_of(self, samples: np.ndarray) -> dict[str, float]:
+        """(100, 52) raw window (``stream.Window.samples``) -> every feature these models need.
+
+        Adds f_calc_decorr against the saved baseline when the models use it.
+        """
+        features = window_features(samples)
+        if self.needs_baseline:
+            if self.baseline is None:
+                raise ModelConfigError(f"the models use {CAL_FEATURE} but the folder has no saved baseline")
+            features[CAL_FEATURE] = self.baseline.decorr(samples)
+        return features
 
     def _warn_on_version_change(self) -> None:
         """Different library versions can change predictions slightly; say so, do not fail."""
@@ -125,8 +148,16 @@ class OccupancyModel:
             Prediction(
                 p_occupied=float(p),
                 occupied=bool(p >= self.threshold),
-                count=self.count_classes[int(np.argmax(cp))],
+                count=self._count_of(bool(p >= self.threshold), cp),
                 count_proba=tuple(float(v) for v in cp),
             )
             for p, cp in zip(p_occupied, count_proba)
         ]
+
+    def _count_of(self, occupied: bool, proba: np.ndarray) -> int:
+        """People count from the random-forest probabilities (and presence, if count follows presence)."""
+        if not self.follows_presence:
+            return self.count_classes[int(np.argmax(proba))]
+        if not occupied:
+            return 0
+        return 2 if proba[self._two_col] > proba[self._one_col] else 1      # a tie counts as 1, as in the notebook

@@ -1,41 +1,77 @@
-"""Empty-room calibration for the optional calibrated mode (notebooks/calibration.ipynb, cells 5 and 8).
+"""Calibration for a new place: adapt the presence and count models with short labelled clips.
 
-A baseline is the per-subcarrier amplitude profile of a quiet empty room. Each later window gets
-``f_calc_decorr`` = 1 - Pearson correlation between its own profile and the baseline profile.
+Method (notebooks/calibration.ipynb, cells 11-15; the recipe is saved in ``models/calibration``):
+
+1. The user records the guided clips in the new place: empty room 2 min, then 1 person sitting still,
+   1 person walking, 2 people sitting still, 2 people walking (1 min each).
+2. The empty clip is also the Baseline: every window gets ``f_calc_decorr`` = 1 - Pearson correlation
+   between its per-subcarrier profile and the empty-room profile.
+3. Presence (LightGBM) and count (random forest) are retrained on the Room A windows + the clip windows,
+   clip windows weighted as the recipe says.
+4. The adapted models and the baseline are saved in one folder that ``predict.OccupancyModel`` loads.
+   Count follows presence: the count model only chooses 1 or 2 people when presence says occupied.
 
 Usage::
 
-    recorder = BaselineRecorder(start_s=stream_start_or_button_time)
-    for window in windows:                      # room empty and quiet
-        recorder.add(window)
-    baseline = recorder.finish()                # CalibrationError if too few windows
-    value = baseline.decorr(window.samples)     # -> features[CAL_FEATURE]
+    recipe = load_recipe(PROJECT_ROOT / "models" / "calibration")
+    recorder = ClipRecorder(recipe.steps)
+    for step in recipe.steps:                       # the dashboard tells the user what to do
+        recorder.start_step(step.name, start_s=stream_time_now)
+        while not recorder.step_complete:
+            for window in new_windows():
+                recorder.add(window)
+    clips = recorder.finish()                       # CalibrationError if a clip is too short
+    save_adapted_model(recipe, clips, PROJECT_ROOT / "models" / "places" / "roomC", place="roomC")
+    model = OccupancyModel(PROJECT_ROOT / "models" / "places" / "roomC")
 """
 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any
 
+import joblib
+import lightgbm
 import numpy as np
+import pandas as pd
+import scipy
+import sklearn
+from lightgbm import LGBMClassifier
+from sklearn.ensemble import RandomForestClassifier
 
+from src.realtime.features import FEATURE_NAMES, window_features
 from src.realtime.parse import N_SUBCARRIERS
 from src.realtime.stream import WARMUP_S, WINDOW_SAMPLES, Window
 
 
 CAL_FEATURE = "f_calc_decorr"
-BASELINE_S =  120.0
+BASELINE_S = 120.0
 MIN_BASELINE_WINDOWS = 20
+MIN_STEP_WINDOWS = 10                  # a 60 s clip gives about 23 windows; fewer than 10 = clip broken off
+RECIPE_FILE = "calibration_config.json"
+MODEL_CONFIG_FILE = "model_config.json"     # the file name predict.OccupancyModel reads
+BASELINE_FILE = "baseline_profile.npy"
+CLIP_WINDOWS_FILE = "clip_windows.csv"
+COUNT_CLASSES = (0, 1, 2)
 
 
 class CalibrationError(ValueError):
-    """A baseline cannot be built (too few windows, or a flat profile)."""
+    """Calibration cannot go on: a broken recipe, too few clip windows, or a flat baseline profile."""
 
+
+# ---------------------------------------------------------------------------------------------
+# Baseline and f_calc_decorr
+# ---------------------------------------------------------------------------------------------
 
 def window_level(samples: np.ndarray) -> np.ndarray:
     """(100, 52) raw window -> (52,) per-subcarrier median over time, before normalisation.
 
-    The median is taken in float32 and then cast to float64, as in cell 5.
+    The median is taken in float32 and then cast to float64, as in the notebook.
     """
     if samples.shape != (WINDOW_SAMPLES, N_SUBCARRIERS):
         raise ValueError(f"expected window shape {(WINDOW_SAMPLES, N_SUBCARRIERS)}, got {samples.shape}")
@@ -72,23 +108,27 @@ class Baseline:
         if _centred(self.profile)[1] == 0.0:
             raise CalibrationError("baseline profile is flat; correlation is undefined")
 
-    def decorr(self, samples: np.ndarray) -> float:
-        """(100, 52) raw window -> f_calc_decorr, in [0, 2]; 0 = same shape as the empty room.
+    def decorr_of_level(self, level: np.ndarray) -> float:
+        """(52,) window level -> f_calc_decorr, in [0, 2]; 0 = same shape as the empty room.
 
         Raises ValueError if the window profile is flat (correlation undefined).
         """
-        centred, norm = _centred(window_level(samples))
+        centred, norm = _centred(level)
         if norm == 0.0:
             raise ValueError("window profile is flat; correlation is undefined")
         ref, ref_norm = _centred(self.profile)
         return float(1.0 - centred @ ref / (norm * ref_norm))
 
+    def decorr(self, samples: np.ndarray) -> float:
+        """(100, 52) raw window -> f_calc_decorr (see ``decorr_of_level``)."""
+        return self.decorr_of_level(window_level(samples))
+
 
 class BaselineRecorder:
-    """Collect the windows of one calibration period and build a Baseline from them.
+    """Collect the windows of one empty-room period and build a Baseline from them.
 
     A window belongs to the period if it lies fully inside [start_s, start_s + duration_s).
-    The caller is responsible for the room being empty and quiet during the period.
+    The caller is responsible for the room being empty during the period.
     """
 
     def __init__(self, start_s: float = WARMUP_S, duration_s: float = BASELINE_S,
@@ -126,3 +166,265 @@ class BaselineRecorder:
         profile = np.median(np.stack(self._levels), axis=0)
         return Baseline(profile=profile, n_windows=self.n_windows,
                         start_s=self.start_s, end_s=float(self._last_end_s))
+
+
+# ---------------------------------------------------------------------------------------------
+# Recipe (models/calibration)
+# ---------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ClipStep:
+    """One guided calibration step: what the user does, the true count, and how long it lasts."""
+
+    name: str
+    count: int
+    seconds: float
+    also_baseline: bool = False
+
+
+@dataclass(frozen=True)
+class Recipe:
+    """The saved calibration method: clip steps, model settings and the Room A training windows."""
+
+    directory: Path
+    config: dict[str, Any]
+    steps: tuple[ClipStep, ...]
+    room_a: pd.DataFrame
+
+
+def _parse_steps(raw_steps: list[dict[str, Any]]) -> tuple[ClipStep, ...]:
+    """Recipe steps -> ClipSteps; exactly one empty step must also be the baseline."""
+    steps = tuple(ClipStep(name=str(s["name"]), count=int(s["count"]), seconds=float(s["seconds"]),
+                           also_baseline=bool(s.get("also_baseline", False))) for s in raw_steps)
+    names = [s.name for s in steps]
+    if len(set(names)) != len(names):
+        raise CalibrationError(f"step names must be unique: {names}")
+    for s in steps:
+        if s.count not in COUNT_CLASSES:
+            raise CalibrationError(f"step {s.name!r}: count must be one of {COUNT_CLASSES}")
+        if s.seconds <= 0:
+            raise CalibrationError(f"step {s.name!r}: seconds must be > 0")
+    baseline_steps = [s for s in steps if s.also_baseline]
+    if len(baseline_steps) != 1 or baseline_steps[0].count != 0:
+        raise CalibrationError("exactly one step must be the baseline, and it must be an empty room")
+    return steps
+
+
+def load_recipe(recipe_dir: str | Path) -> Recipe:
+    """Read ``calibration_config.json`` and the Room A windows from the recipe folder, and check them."""
+    recipe_dir = Path(recipe_dir)
+    try:
+        config = json.loads((recipe_dir / RECIPE_FILE).read_text())
+        steps = _parse_steps(config["clips"]["steps"])
+        room_a = pd.read_csv(recipe_dir / config["training_windows"]["file"])
+        p_cfg, c_cfg = config["presence"], config["count"]
+        features = list(p_cfg["features"]) + list(c_cfg["features"])
+        numbers = [float(p_cfg["clip_weight"]), float(c_cfg["clip_weight"]), float(p_cfg["threshold"])]
+        settings_ok = isinstance(p_cfg["lightgbm"], dict) and isinstance(c_cfg["random_forest"], dict)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise CalibrationError(f"cannot read the calibration recipe in {recipe_dir}: {exc!r}") from exc
+
+    if not settings_ok:
+        raise CalibrationError("recipe model settings must be objects of parameter: value")
+    if numbers[0] <= 0 or numbers[1] <= 0 or not 0.0 < numbers[2] < 1.0:
+        raise CalibrationError("clip weights must be > 0 and the threshold between 0 and 1")
+    unknown = sorted(set(features) - set(FEATURE_NAMES) - {CAL_FEATURE})
+    if unknown:
+        raise CalibrationError(f"recipe features not computed by features.py: {unknown}")
+    missing = sorted((set(features) | {"presence", "count"}) - set(room_a.columns))
+    if missing:
+        raise CalibrationError(f"{config['training_windows']['file']}: missing columns {missing}")
+    if not np.isfinite(room_a[list(dict.fromkeys(features))].to_numpy(dtype=np.float64)).all():
+        raise CalibrationError("Room A windows contain NaN or infinite feature values")
+    if not ((room_a["count"] > 0).astype(int) == room_a["presence"]).all():
+        raise CalibrationError("Room A windows: presence must be 1 exactly when count > 0")
+    return Recipe(directory=recipe_dir, config=config, steps=steps, room_a=room_a)
+
+
+# ---------------------------------------------------------------------------------------------
+# Clip recording
+# ---------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CalibrationClips:
+    """Recorded clips of one place: the baseline and one labelled row per clip window.
+
+    windows: columns step, count, presence, start_s, end_s, the 13 features and f_calc_decorr.
+    """
+
+    baseline: Baseline
+    windows: pd.DataFrame
+
+
+class ClipRecorder:
+    """Record the guided clips of a new place, one step at a time.
+
+    ``start_step`` begins a step at a stream time; a window is kept for the step if it lies fully inside
+    [start_s, start_s + seconds). Starting a step again throws away what it recorded before (a redo).
+    The caller is responsible for the room matching the step (e.g. nobody inside during "empty room").
+    """
+
+    def __init__(self, steps: Iterable[ClipStep], min_step_windows: int = MIN_STEP_WINDOWS) -> None:
+        steps = list(steps)
+        _parse_steps([asdict(s) for s in steps])                       # same checks as the recipe
+        self.steps = {s.name: s for s in steps}
+        if min_step_windows < 1:
+            raise ValueError("min_step_windows must be >= 1")
+        self.min_step_windows = int(min_step_windows)
+        self._active: ClipStep | None = None
+        self._start_s = 0.0
+        self._complete = False
+        self._rows: dict[str, list[dict[str, Any]]] = {}
+        self._levels: dict[str, list[np.ndarray]] = {}
+        self._baseline: BaselineRecorder | None = None
+
+    @property
+    def active_step(self) -> ClipStep | None:
+        """The step being recorded, or None."""
+        return self._active
+
+    @property
+    def step_complete(self) -> bool:
+        """True once a window reaching the end of the active step has arrived (the step is fully recorded)."""
+        return self._complete
+
+    def windows_recorded(self) -> dict[str, int]:
+        """Number of windows kept so far, per step name."""
+        return {name: len(rows) for name, rows in self._rows.items()}
+
+    def start_step(self, name: str, start_s: float) -> None:
+        """Begin (or redo) step ``name`` at stream time ``start_s``."""
+        if name not in self.steps:
+            raise KeyError(f"unknown step {name!r}; steps are {list(self.steps)}")
+        step = self.steps[name]
+        self._active, self._start_s, self._complete = step, float(start_s), False
+        self._rows.pop(name, None)                       # a redo moves the step to the end of the order
+        self._levels.pop(name, None)
+        self._rows[name], self._levels[name] = [], []
+        if step.also_baseline:
+            self._baseline = BaselineRecorder(start_s, step.seconds)
+
+    def stop_step(self) -> None:
+        """Stop recording; windows that arrive now are ignored until the next ``start_step``."""
+        self._active = None
+
+    def add(self, window: Window) -> bool:
+        """Offer one window; return True if it lies inside the active step and was kept."""
+        step = self._active
+        if step is None:
+            return False
+        end_s = self._start_s + step.seconds
+        if window.end_s >= end_s:
+            self._complete = True
+        if window.start_s < self._start_s or window.end_s >= end_s:
+            return False
+
+        features = window_features(window.samples)          # both computed before storing, so a bad window
+        level = window_level(window.samples)                 # raises without leaving rows and levels out of step
+        self._rows[step.name].append({"step": step.name, "count": step.count, "presence": int(step.count > 0),
+                                      "start_s": window.start_s, "end_s": window.end_s, **features})
+        self._levels[step.name].append(level)
+        if step.also_baseline:
+            self._baseline.add(window)
+        return True
+
+    def finish(self) -> CalibrationClips:
+        """Check the clips and add f_calc_decorr; CalibrationError if they cannot adapt the models.
+
+        Steps that were never started are allowed (e.g. no 2 people sitting still), but every recorded step
+        needs ``min_step_windows`` windows, the baseline step is required, and 0, 1 and 2 people must all
+        be present. Rows are in recording order (the order the steps were done), as in the notebook.
+        """
+        self._active = None
+        short = {name: len(rows) for name, rows in self._rows.items() if len(rows) < self.min_step_windows}
+        if short:
+            raise CalibrationError(f"too few windows (need {self.min_step_windows}): {short}")
+        if self._baseline is None:
+            raise CalibrationError("the empty-room step (baseline) was not recorded")
+        baseline = self._baseline.finish()
+        counts = {self.steps[name].count for name in self._rows}
+        if counts != set(COUNT_CLASSES):
+            raise CalibrationError(f"clips must include 0, 1 and 2 people; recorded counts {sorted(counts)}")
+
+        windows = pd.DataFrame([row for rows in self._rows.values() for row in rows])
+        windows[CAL_FEATURE] = [baseline.decorr_of_level(level)
+                                for levels in self._levels.values() for level in levels]
+        return CalibrationClips(baseline=baseline, windows=windows)
+
+
+# ---------------------------------------------------------------------------------------------
+# Adapted models
+# ---------------------------------------------------------------------------------------------
+
+def _fit_with_clips(room_a: pd.DataFrame, clips: pd.DataFrame, features: list[str], label: str,
+                    clip_weight: float, model: Any) -> Any:
+    """Train ``model`` on the Room A rows + the clip rows, clip rows weighted ``clip_weight``."""
+    rows = pd.concat([room_a[features + [label]], clips[features + [label]]], ignore_index=True)
+    weights = np.r_[np.ones(len(room_a)), np.full(len(clips), float(clip_weight))]
+    return model.fit(rows[features], rows[label], sample_weight=weights)
+
+
+def fit_adapted_models(recipe: Recipe, clips: CalibrationClips) -> tuple[LGBMClassifier, RandomForestClassifier]:
+    """Presence and count models of the recipe, retrained on the Room A windows + this place's clips."""
+    p_cfg, c_cfg = recipe.config["presence"], recipe.config["count"]
+    presence = _fit_with_clips(recipe.room_a, clips.windows, list(p_cfg["features"]), "presence",
+                               p_cfg["clip_weight"], LGBMClassifier(**p_cfg["lightgbm"], verbose=-1))
+    count = _fit_with_clips(recipe.room_a, clips.windows, list(c_cfg["features"]), "count",
+                            c_cfg["clip_weight"], RandomForestClassifier(**c_cfg["random_forest"], n_jobs=-1))
+    if list(presence.classes_) != [0, 1]:
+        raise CalibrationError(f"presence model classes {list(presence.classes_)}, expected [0, 1]")
+    if [int(c) for c in count.classes_] != list(COUNT_CLASSES):
+        raise CalibrationError(f"count model classes {list(count.classes_)}, expected {list(COUNT_CLASSES)}")
+    return presence, count
+
+
+def save_adapted_model(recipe: Recipe, clips: CalibrationClips, out_dir: str | Path, place: str,
+                       overwrite: bool = False) -> Path:
+    """Retrain on Room A + the clips and save a model folder that ``predict.OccupancyModel`` loads.
+
+    Saved: presence_lgbm.joblib, count_rf.joblib, the baseline profile, the clip windows (for checking)
+    and model_config.json. Raises FileExistsError if ``out_dir`` already holds a model and not ``overwrite``.
+    """
+    out_dir = Path(out_dir)
+    if (out_dir / MODEL_CONFIG_FILE).exists() and not overwrite:
+        raise FileExistsError(f"{out_dir} already holds a model; pass overwrite=True to replace it")
+    presence, count = fit_adapted_models(recipe, clips)
+    p_cfg, c_cfg = recipe.config["presence"], recipe.config["count"]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    joblib.dump(presence, out_dir / "presence_lgbm.joblib")
+    joblib.dump(count, out_dir / "count_rf.joblib")
+    np.save(out_dir / BASELINE_FILE, clips.baseline.profile)
+    clips.windows.to_csv(out_dir / CLIP_WINDOWS_FILE, index=False)
+
+    config = {
+        "created": date.today().isoformat(),
+        "place": place,
+        "method": recipe.config.get("method", ""),
+        "recipe": str(recipe.directory),
+        "presence": {"model_file": "presence_lgbm.joblib", "features": list(p_cfg["features"]),
+                     "threshold": float(p_cfg["threshold"]), "settings": dict(p_cfg["lightgbm"]),
+                     "clip_weight": float(p_cfg["clip_weight"])},
+        "count": {"model_file": "count_rf.joblib", "features": list(c_cfg["features"]),
+                  "follows_presence": True, "settings": dict(c_cfg["random_forest"]),
+                  "clip_weight": float(c_cfg["clip_weight"])},
+        "calibration": {"feature": CAL_FEATURE, "baseline_file": BASELINE_FILE,
+                        "baseline_windows": clips.baseline.n_windows,
+                        "baseline_start_s": clips.baseline.start_s, "baseline_end_s": clips.baseline.end_s},
+        "training": {"room_a_windows": len(recipe.room_a), "clip_windows": len(clips.windows),
+                     "clip_windows_per_step": clips.windows["step"].value_counts(sort=False).to_dict()},
+        "versions": {"python_lightgbm": lightgbm.__version__, "scikit_learn": sklearn.__version__,
+                     "scipy": scipy.__version__, "numpy": np.__version__},
+    }
+    (out_dir / MODEL_CONFIG_FILE).write_text(json.dumps(config, indent=2))
+    return out_dir
+
+
+def load_baseline(model_dir: str | Path, config: dict[str, Any]) -> Baseline | None:
+    """Baseline saved with an adapted model, or None if the folder has none (e.g. the Room A models)."""
+    cal = config.get("calibration", {})
+    if "baseline_file" not in cal:
+        return None
+    return Baseline(profile=np.load(Path(model_dir) / cal["baseline_file"]),
+                    n_windows=int(cal["baseline_windows"]),
+                    start_s=float(cal["baseline_start_s"]), end_s=float(cal["baseline_end_s"]))
