@@ -1,0 +1,129 @@
+{
+  "created": "2026-12-12",
+  "source": "notebooks/calibration.ipynb",
+  "method": "retrain on the Room A windows + the new place's labelled clips (clip rows weighted), with f_calc_decorr computed against the place's empty clip; count only decides 1 or 2 people when presence says occupied",
+  "clips": {
+    "warmup_s": 5.0,
+    "steps": [
+      {
+        "name": "empty room",
+        "count": 0,
+        "seconds": 120.0,
+        "also_baseline": true
+      },
+      {
+        "name": "1 person sitting still",
+        "count": 1,
+        "seconds": 60.0
+      },
+      {
+        "name": "1 person walking",
+        "count": 1,
+        "seconds": 60.0
+      },
+      {
+        "name": "2 people sitting still",
+        "count": 2,
+        "seconds": 60.0
+      },
+      {
+        "name": "2 people walking",
+        "count": 2,
+        "seconds": 60.0
+      }
+    ],
+    "window_rule": "a window is used only if it lies completely inside one step"
+  },
+  "training_windows": {
+    "file": "room_a_windows.csv",
+    "rows": 2346,
+    "sessions": [
+      "roomA_d1_s1",
+      "roomA_d2_s1",
+      "roomA_d3_s1",
+      "roomA_d4_s1"
+    ]
+  },
+  "presence": {
+    "features": [
+      "f_power_0p5to1Hz",
+      "f_corr_mean",
+      "f_std_mean",
+      "f_power_0to0p5Hz",
+      "f_slow_to_fast",
+      "f_rmsdiff_500ms_mean",
+      "f_absdiff_500ms_mean",
+      "f_spectral_entropy",
+      "f_active_share",
+      "f_mad_mean",
+      "f_absdiff_50ms_max",
+      "f_calc_decorr"
+    ],
+    "lightgbm": {
+      "max_depth": 3,
+      "min_child_samples": 10,
+      "n_estimators": 100,
+      "learning_rate": 0.03,
+      "num_leaves": 7,
+      "subsample": 0.8,
+      "subsample_freq": 1,
+      "colsample_bytree": 0.8,
+      "class_weight": "balanced",
+      "random_state": 0
+    },
+    "clip_weight": 3.0,
+    "threshold": 0.5
+  },
+  "count": {
+    "features": [
+      "f_absdiff_500ms_mean",
+      "f_mad_mean",
+      "f_absdiff_50ms_mean",
+      "f_power_0p5to1Hz",
+      "f_power_1to3Hz",
+      "f_slow_to_fast",
+      "f_corr_mean",
+      "f_calc_decorr"
+    ],
+    "random_forest": {
+      "max_depth": 8,
+      "min_samples_leaf": 5,
+      "n_estimators": 200,
+      "class_weight": "balanced",
+      "random_state": 0
+    },
+    "clip_weight": 3.0,
+    "classes": [
+      0,
+      1,
+      2
+    ],
+    "follows_presence": true
+  },
+  "results": {
+    "presence_balanced_accuracy": {
+      "room_a_mean": 0.809,
+      "room_a_no_adaptation": 0.709,
+      "room_b": 0.717,
+      "room_b_no_adaptation": 0.568
+    },
+    "count_macro_f1": {
+      "room_a_mean": 0.551,
+      "room_a_no_adaptation": 0.464,
+      "room_b": 0.393,
+      "room_b_no_adaptation": 0.305
+    }
+  },
+  "limitations": [
+    "the clips contain no fan or other appliance: a fan in the new place is often read as a person (Room B fan false positives 0.92)",
+    "count stays well below the 0.70 macro F1 target; 1 and 2 people are often confused",
+    "the clips are labelled by the instructions shown to the user; wrong behaviour gives wrong labels",
+    "Room B is one session; Room A days are the main estimate"
+  ],
+  "versions": {
+    "python_lightgbm": "4.7.0",
+    "scikit_learn": "1.9.1",
+    "numpy": "2.5.4",
+    "pandas": "3.1.0"
+  }
+}
