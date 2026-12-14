@@ -1,7 +1,8 @@
 """Load a saved model folder and turn window features into presence and count predictions.
 
 Two kinds of folder:
-- ``models/roomA``: the base Room A models; presence and count are predicted independently.
+- ``models/roomA``: the base Room A models; presence and count are predicted independently
+  (unless ``OccupancyModel(..., follows_presence=True)`` is used).
 - an adapted folder from ``calibration.save_adapted_model``: the models also use f_calc_decorr against the
   saved baseline, and count follows presence (0 when presence says empty, otherwise the more likely of 1 and 2).
 """
@@ -66,9 +67,13 @@ def _check_features(model: Any, expected: list[str], name: str, known: tuple[str
 
 
 class OccupancyModel:
-    """Presence (LightGBM) + count (random forest) models, as saved in one model folder."""
+    """Presence (LightGBM) + count (random forest) models, as saved in one model folder.
 
-    def __init__(self, model_dir: str | Path) -> None:
+    follows_presence: None = as saved in the folder's config; True/False overrides it (the dashboard
+                      uses True for every model, so the count never contradicts presence).
+    """
+
+    def __init__(self, model_dir: str | Path, follows_presence: bool | None = None) -> None:
         model_dir = Path(model_dir)
         try:
             with (model_dir / CONFIG_FILE).open() as f:
@@ -77,7 +82,8 @@ class OccupancyModel:
             self.presence_features: list[str] = list(presence["features"])
             self.count_features: list[str] = list(count["features"])
             self.threshold = float(presence["threshold"])
-            self.follows_presence = bool(count.get("follows_presence", False))
+            saved_follows = bool(count.get("follows_presence", False))
+            self.follows_presence = saved_follows if follows_presence is None else bool(follows_presence)
             self._presence = joblib.load(model_dir / presence["model_file"])
             self._count = joblib.load(model_dir / count["model_file"])
             self.baseline = load_baseline(model_dir, self.config)

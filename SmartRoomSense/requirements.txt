@@ -9,3 +9,5 @@ jupyter
 ipykernel
 lightgbm
 mlflow
+fastapi
+httpx

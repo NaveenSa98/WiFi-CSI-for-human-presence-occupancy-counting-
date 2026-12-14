@@ -5,9 +5,9 @@ from __future__ import annotations
 import numpy as np
 
 from src.realtime.parse import N_SUBCARRIERS
+from src.realtime.stream import FS_OUT as RATE_HZ
+from src.realtime.stream import WINDOW_SAMPLES
 
-RATE_HZ = 20
-WINDOW_SAMPLES = 100
 FEATURE_NAMES: tuple[str, ...] = (
     "f_std_mean",
     "f_mad_mean",
@@ -37,7 +37,7 @@ _BAND_MASKS = {name: (_FREQS > 0) & (_FREQS >= lo) & (_FREQS < hi) for name, (lo
 _EPS_RATIO = 1e-12                          # cell 27
 _EPS_STD = 1e-9                             # cell 28
 _OFF_DIAGONAL = ~np.eye(N_SUBCARRIERS, dtype=bool)
-_ACTIVE_STD = 0.20 
+_ACTIVE_STD = 0.20
 _USABLE = (_FREQS > 0) & (_FREQS <= 5.0)
 
 
@@ -75,7 +75,7 @@ def window_features(samples: np.ndarray) -> dict[str, float]:
     """(100, 52) raw 20 Hz window (``stream.Window.samples``) -> {feature name: value}.
 
     The window is normalised here (version A). The arithmetic is the notebook's batch code applied
-       to a batch of one window, so values match the notebook (float32 features exactly).
+    to a batch of one window, so values match the notebook (float32 features exactly).
     """
     window = normalise(samples)
     x = window[None]                                         # (1, 100, 52), as in the notebook

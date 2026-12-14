@@ -1,4 +1,4 @@
-"Replay recorded CSI files through the real-time pipeline, as if the packets were arriving live."""
+"""Replay recorded CSI files through the real-time pipeline, as if the packets were arriving live."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import pandas as pd
 from sklearn.metrics import balanced_accuracy_score, f1_score
 
 from src.collect.common import TIMESTAMP_WRAP
-from src.realtime.features import window_features
 from src.realtime.parse import read_recording
 from src.realtime.predict import OccupancyModel, Prediction
 from src.realtime.stream import CsiStream, Window
@@ -25,6 +24,7 @@ DEFAULT_OUT = PROJECT_ROOT / "reports" / "tables" / "replay_{models}.csv"
 END_TRIM_S = 5.0                                   # signal_processing.ipynb, cell 24
 LABEL_COLUMNS = ["session_id", "block", "count", "presence", "activity", "posture", "disturbance"]
 MODEL_SETS = ("lodo", "final")
+
 
 @dataclass(frozen=True)
 class WindowResult:
@@ -46,16 +46,18 @@ class RecordingResult:
     recording_end_s: float | None
 
 
-class _Pacer:
+class Pacer:
     """Sleep so that packets come out at their recorded times, divided by ``speed``.
 
     Uses one absolute schedule from the first packet, so sleep errors do not add up.
+    sleep: the function that waits (seconds); e.g. ``threading.Event.wait`` so a stop can interrupt it.
     """
 
-    def __init__(self, speed: float) -> None:
+    def __init__(self, speed: float, sleep: Callable[[float], object] = time.sleep) -> None:
         if speed <= 0:
             raise ValueError("speed must be > 0")
         self._speed = speed
+        self._sleep = sleep
         self._start = 0.0
         self._elapsed_s = 0.0
         self._last_ts: int | None = None
@@ -68,7 +70,7 @@ class _Pacer:
         self._last_ts = timestamp_us
         delay = self._start + self._elapsed_s / self._speed - time.perf_counter()
         if delay > 0:
-            time.sleep(delay)
+            self._sleep(delay)
 
 
 def replay_recording(
@@ -85,13 +87,13 @@ def replay_recording(
     path = Path(path)
     name = f"{path.parent.name}/{path.name}"
     stream = CsiStream()
-    pacer = _Pacer(speed) if speed is not None else None
+    pacer = Pacer(speed) if speed is not None else None
     results: list[WindowResult] = []
 
     def handle(windows: list[Window]) -> None:
         for w in windows:
             result = WindowResult(name, w.segment, w.start_s, w.end_s,
-                                  model.predict(window_features(w.samples)))
+                                  model.predict(model.features_of(w.samples)))
             results.append(result)
             if on_window is not None:
                 on_window(result)

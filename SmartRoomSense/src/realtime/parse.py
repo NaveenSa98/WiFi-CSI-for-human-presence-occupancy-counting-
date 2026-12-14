@@ -16,8 +16,9 @@ _KEPT = np.asarray(KEPT_POSITIONS)
 _TIMESTAMP_INDEX = FIRMWARE_COLUMNS.index("local_timestamp")
 _DATA_INDEX = FIRMWARE_COLUMNS.index("data")
 
+
 class PacketError(ValueError):
-    """"A row that cannot be turned into a CSI packet"""
+    """A row that cannot be turned into a CSI packet."""
 
 
 @dataclass(frozen=True)

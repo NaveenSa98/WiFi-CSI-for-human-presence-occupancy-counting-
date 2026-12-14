@@ -155,10 +155,6 @@ class BaselineRecorder:
         self._last_end_s = window.end_s
         return True
 
-    def is_complete(self, now_s: float) -> bool:
-        """True once stream time has passed the end of the period."""
-        return now_s >= self.end_s
-
     def finish(self) -> Baseline:
         """Build the Baseline; CalibrationError if fewer than ``min_windows`` windows were kept."""
         if self.n_windows < self.min_windows:
