@@ -2,16 +2,18 @@
 //   Setup (7a): the recipe steps, the place name, the empty-room confirmation and the overwrite safeguard.
 //   Steps (7b): record each step after a countdown; the server keeps the windows that fall fully inside
 //   the step and reports progress over /ws.
-//   Training (7c): Finish & train once every step is done or skipped; the server trains in the background
-//   and keeps the new model aside; the current model stays in use.
-//   Test and choice (8a): optionally record each situation again (1 min, held out: never used for training),
-//   then use the new model (saved to models/places/<place>/) or keep the current one (the new one is deleted).
-//   Comparison (8b): while testing, both models are scored on the test steps done so far (GET /api/calibration/
-//   comparison), refreshed whenever a test step finishes, is redone or skipped.
+//   Training (7c): Finish & train once every step is done or skipped (the empty room and at least one step with
+//   people); the server trains in the background and keeps the new model aside; the current model stays in use.
+//   Choice (8a): use the new model (saved to models/places/<place>/) or keep the current one (the new one is deleted).
+//   Test (8c): optionally one scripted held-out recording of the situations recorded for training (never used for
+//   training): a countdown, then 1 min per situation back to back; the page says what to do, beeps at every
+//   change, and the server leaves the first seconds after a change unscored.
+//   Comparison (8b): both models are scored on the test parts done so far (GET /api/calibration/comparison),
+//   refreshed whenever a part finishes.
 // Place names are user input: they are only ever set with textContent / value, never as HTML.
 import {
   ApiError, cancelCalibration, finishCalibration, getCalibration, getComparison, keepCurrentModel, skipStep,
-  startCalibration, startStep, stopStep, useTrainedModel,
+  startCalibration, startStep, startTest, stopStep, stopTest, useTrainedModel,
 } from "../api.js";
 import { streamStatus } from "../status.js";
 
@@ -20,15 +22,13 @@ const PLACE_NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const PLACE_NAME_RULE = "Use 1-40 lowercase letters, digits, _ or -, starting with a letter or digit.";
 const COUNTDOWN_S = 10;          // time to get into position
 const LEAVE_COUNTDOWN_S = 10;    // empty-room step: the person who pressed Start must also leave the room
+const TEST_TICK_MS = 250;        // test clock refresh between server updates (one per window, every 2.5 s)
+const TEST_CLOCK_AHEAD_S = 3;    // the test clock runs at most this far past the last server update
+const CHANGE_SOON_S = 10;        // the "Next" line is highlighted this long before a change
+const PEOPLE = { 0: "an empty room", 1: "1 person", 2: "2 people" };
 
 /** Countdown before a step starts recording. */
 const countdownFor = (step) => (step.count === 0 ? LEAVE_COUNTDOWN_S : COUNTDOWN_S);
-
-/** True while the session records held-out test steps (after training, before the choice). */
-const testing = (session) => session?.stage === "trained";
-
-/** The steps that can be recorded now: the test steps once trained, else the training clip steps. */
-const activeSteps = (session) => (testing(session) ? session.tests : session.steps);
 
 const TEMPLATE = `
   <div class="grid items-start gap-6 grid-cols-1 min-[820px]:grid-cols-[minmax(260px,330px)_minmax(0,1fr)]">
@@ -96,11 +96,40 @@ const TEMPLATE = `
             <i class="ph ph-check-circle text-accent"></i> <span data-ref="test-intro-title"></span>
           </span>
           <p class="mt-2">
-            Optional test: record each situation again for 1 minute. These recordings are never used for
-            training, so they show how the models really do in this room. You can skip any of them, or choose
-            in the left panel right away.
+            Optional: run the test below to see how both models do on a recording neither of them was trained
+            on. Or choose in the left panel right away.
           </p>
         </div>
+
+        <div data-ref="test-ui" class="flex min-w-0 flex-col gap-6" hidden>
+          <div class="flex flex-wrap items-baseline justify-between gap-3">
+            <span class="kicker" data-ref="test-kicker"></span>
+            <span class="tag tag-neutral" data-ref="test-tag" aria-live="polite"></span>
+          </div>
+          <div>
+            <h2 data-ref="test-title" class="text-2xl font-normal"></h2>
+            <p data-ref="test-instr" class="mt-2 max-w-[560px] text-[13px] leading-relaxed text-neutral-400"></p>
+          </div>
+          <div class="cal-stage">
+            <div class="flex w-full max-w-[440px] flex-col items-center gap-3 text-center">
+              <i data-ref="test-icon" class="ph text-[56px] text-accent"></i>
+              <span data-ref="test-clock" class="tabular-nums text-[48px] font-medium leading-none text-accent-400"></span>
+              <span data-ref="test-next" class="text-[13px] leading-normal text-neutral-400" aria-live="polite"></span>
+              <div data-ref="test-progress" class="flex w-full flex-col gap-2">
+                <div class="prob-bar h-[6px]" data-top><div data-ref="test-bar" style="width:0%"></div></div>
+                <span data-ref="test-overall" class="text-xs text-neutral-500"></span>
+              </div>
+            </div>
+          </div>
+          <p data-ref="test-error" class="text-xs leading-normal text-warn" role="alert" hidden></p>
+          <div class="flex flex-wrap items-center gap-3">
+            <button class="btn btn-primary" data-ref="test-start"><i class="ph ph-play"></i> <span data-ref="test-start-label">Run test</span></button>
+            <button class="btn btn-secondary" data-ref="test-stop"><i class="ph ph-stop"></i> Stop test</button>
+            <span data-ref="test-blocked" class="text-xs text-neutral-500"></span>
+          </div>
+        </div>
+
+        <div data-ref="step-ui" class="flex min-w-0 flex-col gap-6">
         <div class="flex flex-wrap items-baseline justify-between gap-3">
           <span class="kicker" data-ref="step-kicker"></span>
           <span class="tag tag-neutral" data-ref="phase-tag" aria-live="polite"></span>
@@ -153,6 +182,7 @@ const TEMPLATE = `
           <span data-ref="step-blocked" class="text-xs text-neutral-500"></span>
         </div>
         <span data-ref="summary" class="text-xs text-neutral-500"></span>
+        </div>
 
         <div data-ref="compare" class="flex min-w-0 flex-col gap-4" hidden>
           <div class="h-px bg-divider"></div>
@@ -260,19 +290,51 @@ function stepRow(step) {
   return li;
 }
 
-/** Sub line and icon of a row for a step state (null = no session yet). Seconds and the baseline flag come
- *  from the state when there is one: test steps are shorter than the recipe's and never a baseline. */
-function rowLook(step, state) {
+/** Sub line and icon of a row for a training step state or a test part (null = no session yet). Seconds and
+ *  the baseline flag come from the state when there is one: test parts are shorter and never a baseline. */
+function rowLook(step, state, isTest = false) {
   const info = state ?? step;
   const plain = info.baseline ? `${duration(info.seconds)} · also the empty-room baseline` : duration(info.seconds);
   if (!state) return { sub: plain, icon: stepIcon(step) };
   switch (state.status) {
     case "recording": return { sub: `Recording… ${state.windows} windows`, icon: stepIcon(step) };
     case "done": return { sub: `${state.windows} windows`, icon: "ph-check" };
-    case "failed": return { sub: "Redo needed", icon: "ph-warning" };
+    case "failed": return { sub: isTest ? "Not scored" : "Redo needed", icon: "ph-warning" };
     case "skipped": return { sub: "Skipped", icon: "ph-skip-forward" };
     default: return { sub: plain, icon: stepIcon(step) };
   }
+}
+
+/** What the people do during a test part (they follow the page, so no Start button is mentioned). */
+function testInstruction(part) {
+  if (part.count === 0) return "Everyone stays out of the room until the next beep. Close the door if you can.";
+  return stepInstruction(part);
+}
+
+/** What changes in the room when the test moves from part `prev` (null = the countdown) to part `next`. */
+function changeHint(prev, next) {
+  if (next.count === 0) return "everyone leaves the room";
+  const walk = next.name.includes("walk");
+  const before = prev === null ? 0 : prev.count;
+  if (next.count === 1) {
+    if (before === 0) return walk ? "1 person comes in and walks around" : "1 person comes in and sits still";
+    if (before === 2) return walk ? "one person leaves; the other walks around" : "one person leaves; the other sits still";
+    return walk ? "the person now walks around" : "the person now sits still";
+  }
+  if (before === 0) return walk ? "2 people come in and walk around" : "2 people come in and sit apart, still";
+  if (before === 1) return walk ? "a second person comes in; both walk around" : "a second person comes in; both sit still";
+  return walk ? "both now walk around" : "both now sit still";
+}
+
+/** Where the test script is at `t` seconds after Run test: index -1 = the countdown, parts.length = past the end.
+ *  `left` is the time to the next change; `settling` is true while the part's first seconds are not scored. */
+function testPhase(session, t) {
+  const parts = session.tests;
+  if (t < session.test.lead_in_s) return { index: -1, left: session.test.lead_in_s - t, settling: false };
+  const index = parts.findIndex((p) => t < p.at_s + p.seconds);
+  if (index === -1) return { index: parts.length, left: 0, settling: false };
+  const part = parts[index];
+  return { index, left: part.at_s + part.seconds - t, settling: t < part.scored_from_s };
 }
 
 /** Why Begin cannot be used right now regardless of the form, or "" if it can. */
@@ -356,7 +418,7 @@ function metricsTable(models) {
 function stepsTable(comparison) {
   const table = el("table", "cmp-table");
   const head = el("thead");
-  head.append(headerRow(comparison.models, "Test step · right presence / right count"));
+  head.append(headerRow(comparison.models, "Test part · right presence / right count"));
   const body = el("tbody");
   for (const step of comparison.steps) {
     const tr = el("tr");
@@ -393,13 +455,12 @@ function confusionGrid(model) {
 
 /** Caveats under the comparison: what was tested, what is missing, and how much to trust it. */
 function comparisonNote(comparison) {
-  const parts = [`${comparison.windows} test windows from ${comparison.steps.length} test step`
+  const parts = [`${comparison.windows} test windows from ${comparison.steps.length} test part`
     + `${comparison.steps.length === 1 ? "" : "s"}, recorded in this session (expect somewhat lower `
     + "accuracy on other days)."];
   const missing = [0, 1, 2].filter((c) => !comparison.counts_tested.includes(c));
   if (missing.length) {
-    const names = missing.map((c) => ({ 0: "an empty room", 1: "1 person", 2: "2 people" })[c]);
-    parts.push(`No test with ${names.join(" or ")}, so the scores do not cover it.`);
+    parts.push(`No test with ${missing.map((c) => PEOPLE[c]).join(" or ")}, so the scores do not cover it.`);
   }
   if (comparison.models[0].presence.balanced_accuracy === null) {
     parts.push("Presence accuracy needs both an empty-room test and a test with people.");
@@ -432,6 +493,10 @@ export function mountCalibrate(root, store) {
   let previousModel = null;      // label of the model in use when training started (shown while training)
   let compareKey = null;         // what the shown comparison was asked for (session, model in use, done tests)
   let compareSeq = 0;            // number of the latest comparison request (older replies are ignored)
+  let testClock = null;          // {elapsed, status, at}: the last test time from the server and when it came
+  let testTimer = null;          // interval that redraws the test clock while the test runs
+  let testStage = null;          // test phase index drawn last ("-1" = countdown), to beep when it changes
+  let audio = null;              // AudioContext for the beeps, made when Run test is pressed (a user gesture)
 
   /** Store a new session (or null) next to the unchanged recipe. */
   const setSession = (session) => store.set({ calibration: { ...store.get().calibration, session } });
@@ -517,7 +582,7 @@ export function mountCalibrate(root, store) {
   function beginCountdown(name) {
     endCountdown();
     showError("step-error", "");
-    const step = activeSteps(store.get().calibration.session).find((s) => s.name === name);
+    const step = store.get().calibration.session.steps.find((s) => s.name === name);
     countdown = { name, left: countdownFor(step), timer: null };
     countdown.timer = setInterval(() => {
       countdown.left -= 1;
@@ -531,25 +596,24 @@ export function mountCalibrate(root, store) {
     render(store.get());
   }
 
-  /** First step that still needs recording (else the last one), among the steps recordable now. */
+  /** First training step that still needs recording (else the last one). */
   function firstOpenStep(session) {
-    const steps = activeSteps(session);
+    const steps = session.steps;
     const open = steps.find((s) => s.status === "recording")
       ?? steps.find((s) => s.status !== "done" && s.status !== "skipped");
     return (open ?? steps[steps.length - 1]).name;
   }
 
-  /** Draw the selected step: title, instruction, phase box and the buttons that apply. */
+  /** Draw the selected training step: title, instruction, phase box and the buttons that apply. */
   function renderStep(state, session) {
-    const steps = activeSteps(session);
+    const steps = session.steps;
     const index = steps.findIndex((s) => s.name === viewed);
     const step = steps[index];
     const recording = steps.find((s) => s.status === "recording") ?? null;
     const counting = countdown !== null && countdown.name === step.name;
     const phase = counting ? "countdown" : step.status === "pending" ? "ready" : step.status;
 
-    ref("step-kicker").textContent =
-      `${testing(session) ? "TEST" : "STEP"} ${index + 1} OF ${steps.length} · ${session.place}`;
+    ref("step-kicker").textContent = `STEP ${index + 1} OF ${steps.length} · ${session.place}`;
     ref("phase-tag").textContent = { ready: "Ready", countdown: "Countdown", recording: "Recording",
                                      done: "Complete", failed: "Stopped", skipped: "Skipped" }[phase];
     ref("step-title").textContent = title(step.name);
@@ -597,30 +661,31 @@ export function mountCalibrate(root, store) {
 
     const done = steps.filter((s) => s.status === "done").length;
     const skipped = steps.filter((s) => s.status === "skipped").length;
-    const what = testing(session) ? "test steps" : "steps";
     let next = "";
-    if (testing(session)) next = " · choose in the left panel when you are done.";
-    else if (session.finish.ok) next = " · ready: use Finish & train in the recipe panel.";
-    ref("summary").textContent = `${done} of ${steps.length} ${what} recorded`
+    if (session.finish.ok) next = " · ready: use Finish & train in the recipe panel.";
+    ref("summary").textContent = `${done} of ${steps.length} steps recorded`
       + (skipped ? `, ${skipped} skipped` : "") + next;
   }
 
-  /** Update the step rows (clip steps, or the test steps once trained): status icon, sub line, selected
-   *  row; rows are selectable while steps can be recorded. */
+  /** Update the recipe rows: the training steps while recording (selectable), the test parts once trained (the
+   *  part being recorded is marked; a situation not recorded for training is not in the test). */
   function renderRows(state, session) {
     const recipeSteps = state.calibration.recipe.steps;
-    const steps = session ? activeSteps(session) : null;
+    const inTest = session?.stage === "trained";
+    const steps = !session ? null : inTest ? session.tests : session.steps;
+    const current = inTest ? session.tests.find((p) => p.status === "recording")?.name ?? null : viewed;
     const locked = countdown !== null || Boolean(steps?.some((s) => s.status === "recording"));
     ref("steps").querySelectorAll("[data-step]").forEach((row) => {
       const step = recipeSteps.find((s) => s.name === row.dataset.step);
       const stepState = steps ? steps.find((s) => s.name === step.name) ?? null : null;
-      const look = rowLook(step, stepState);
+      const look = inTest && !stepState ? { sub: "Not recorded, so not tested", icon: "ph-minus" }
+        : rowLook(step, stepState, inTest);
       row.querySelector("[data-sub]").textContent = look.sub;
       row.querySelector("i").className = `ph ${look.icon}`;
-      row.dataset.status = stepState ? stepState.status : "pending";
-      row.toggleAttribute("data-selected", Boolean(session) && step.name === viewed);
-      row.disabled = !session || locked || !(session.stage === "recording" || testing(session));
-      if (session && step.name === viewed) row.setAttribute("aria-current", "step");
+      row.dataset.status = stepState ? stepState.status : inTest ? "skipped" : "pending";
+      row.toggleAttribute("data-selected", Boolean(session) && step.name === current);
+      row.disabled = !session || locked || session.stage !== "recording";
+      if (session && step.name === current) row.setAttribute("aria-current", "step");
       else row.removeAttribute("aria-current");
     });
   }
@@ -630,9 +695,13 @@ export function mountCalibrate(root, store) {
     const { ok, problem } = session.finish;
     const blocked = countdown !== null;
     ref("finish").disabled = busy || !ok || blocked;
-    ref("finish-note").textContent = ok
-      ? "Trains new presence and count models on the Room A windows plus these clips."
-      : problem;
+    const recorded = new Set(session.steps.filter((s) => s.status === "done").map((s) => s.count));
+    const untrained = [1, 2].filter((c) => !recorded.has(c)).map((c) => PEOPLE[c]);
+    ref("finish-note").textContent = !ok ? problem
+      : "Trains new presence and count models on the Room A windows plus these clips."
+        + (untrained.length ? ` No clips with ${untrained.join(" or ")}: the new model knows ${untrained.join(" and ")} `
+          + `only from the Room A data, so expect it to be less accurate with ${untrained.join(" or ")} in this room.`
+          : "");
     showError("train-error", session.train_error ? `Training failed: ${session.train_error}` : "");
 
     ref("training-title").textContent = `Training “${session.place}”…`;
@@ -672,6 +741,156 @@ export function mountCalibrate(root, store) {
     }
   }
 
+  // ---- scripted test ----
+
+  /** Seconds since Run test: the server's time (one update per window) moved on with the local clock,
+   *  at most TEST_CLOCK_AHEAD_S past the last update (so a stalled stream stops the clock). */
+  function testElapsed(test) {
+    if (!testClock || testClock.elapsed !== test.elapsed_s || testClock.status !== test.status) {
+      testClock = { elapsed: test.elapsed_s, status: test.status, at: performance.now() };
+    }
+    if (test.status !== "running") return test.elapsed_s;
+    const ahead = Math.min(TEST_CLOCK_AHEAD_S, (performance.now() - testClock.at) / 1000);
+    return Math.min(test.total_s, test.elapsed_s + ahead);
+  }
+
+  /** Short beep (the people may be outside the room or away from the screen); silent if audio is unavailable. */
+  function beep() {
+    if (!audio) return;
+    try {
+      const osc = audio.createOscillator();
+      const gain = audio.createGain();
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.25, audio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.5);
+      osc.connect(gain).connect(audio.destination);
+      osc.start();
+      osc.stop(audio.currentTime + 0.5);
+    } catch (error) {
+      console.warn("dashboard: beep failed", error);
+    }
+  }
+
+  /** Start or stop the clock redraw so it runs exactly while the test runs. */
+  function syncTestTimer(running) {
+    if (running && testTimer === null) {
+      testTimer = setInterval(() => {
+        const session = store.get().calibration?.session;
+        if (session?.stage === "trained") renderTest(store.get(), session);
+      }, TEST_TICK_MS);
+    } else if (!running && testTimer !== null) {
+      clearInterval(testTimer);
+      testTimer = null;
+    }
+  }
+
+  /** Draw the test panel: what to do now, the time to the next change, what comes next, and the buttons. */
+  function renderTest(state, session) {
+    const test = session.test;
+    const parts = session.tests;
+    const running = test.status === "running";
+    const t = testElapsed(test);
+    const phase = running ? testPhase(session, t) : null;
+    const show = (name, on) => { ref(name).hidden = !on; };
+
+    // Beep when a part begins (not when the page first draws a run that is already going: testStage is null then).
+    const phaseIndex = phase ? phase.index : null;
+    if (phaseIndex !== null && testStage !== null && phaseIndex !== testStage && phaseIndex >= 0) beep();
+    testStage = phaseIndex;
+
+    ref("test-kicker").textContent = `HELD-OUT TEST · ${session.place}`;
+    show("test-clock", running);
+    show("test-progress", test.status !== "idle");
+    ref("test-next").classList.remove("text-accent-300");
+    ref("test-next").classList.add("text-neutral-400");
+
+    const scored = parts.filter((p) => p.status === "done");
+    const windows = parts.reduce((n, p) => n + (p.status === "failed" ? 0 : p.windows), 0);
+    ref("test-bar").style.width = `${Math.min(100, (100 * t) / test.total_s).toFixed(1)}%`;
+    ref("test-overall").textContent = `${clock(t)} / ${clock(test.total_s)} · ${windows} windows recorded`;
+
+    if (!running) {
+      const order = parts.map((p) => title(p.name)).join(" → ");
+      const tag = { idle: "Optional", finished: "Finished", stopped: "Stopped" }[test.status];
+      ref("test-tag").textContent = tag;
+      ref("test-icon").className = `ph ${test.status === "stopped" ? "ph-warning text-warn"
+        : test.status === "finished" ? "ph-check-circle text-accent" : "ph-play-circle text-accent"} text-[56px]`;
+      if (test.status === "idle") {
+        ref("test-title").textContent = "Test both models in one run";
+        ref("test-instr").textContent = `One recording of the ${parts.length} situation`
+          + `${parts.length === 1 ? "" : "s"} you recorded: a ${test.lead_in_s} s countdown to leave the room, `
+          + `then 1 min each, back to back (${clock(test.total_s)} in total). Keep this page open: it shows `
+          + `what to do and beeps at every change. The first ${test.settle_s} s after a change are not scored. `
+          + "Neither model has seen this recording.";
+        ref("test-next").textContent = `Order: ${order}`;
+      } else {
+        ref("test-title").textContent = test.status === "finished" ? "Test finished" : "Test stopped";
+        const failed = parts.filter((p) => p.status === "failed").map((p) => title(p.name));
+        ref("test-instr").textContent = (test.status === "stopped" ? `${test.error} ` : "")
+          + `Scored: ${scored.length} of ${parts.length} parts; the comparison below uses them.`
+          + (failed.length ? ` Not scored: ${failed.join(", ")} (see the left panel).` : "")
+          + " Running the test again replaces this recording.";
+        ref("test-next").textContent = "";
+      }
+    } else if (phase.index === -1) {
+      const first = parts[0];
+      ref("test-tag").textContent = "Countdown";
+      ref("test-icon").className = "ph ph-timer text-[56px] text-accent";
+      ref("test-title").textContent = "Get ready";
+      ref("test-instr").textContent = first.count === 0
+        ? "Everyone leaves the room now and stays out until the beep. Close the door if you can."
+        : `Get into position: ${changeHint(null, first)}.`;
+      ref("test-clock").textContent = clock(Math.ceil(phase.left));
+      ref("test-next").textContent = `First: ${title(first.name)}`;
+    } else if (phase.index >= parts.length) {
+      ref("test-tag").textContent = "Finishing";
+      ref("test-icon").className = "ph ph-hourglass text-[56px] text-accent";
+      ref("test-title").textContent = "Finishing…";
+      ref("test-instr").textContent = "The last part has ended; waiting for its final windows.";
+      ref("test-clock").textContent = clock(0);
+      ref("test-next").textContent = "";
+    } else {
+      const part = parts[phase.index];
+      const next = parts[phase.index + 1] ?? null;
+      ref("test-tag").textContent = phase.settling ? "Changing · not scored yet" : "Recording";
+      ref("test-icon").className = `ph ${stepIcon(part)} text-[56px] text-accent`;
+      ref("test-title").textContent = `${phase.index + 1}/${parts.length} · ${title(part.name)}`;
+      ref("test-instr").textContent = testInstruction(part);
+      ref("test-clock").textContent = clock(Math.ceil(phase.left));
+      ref("test-next").textContent = next
+        ? `Next in ${clock(Math.ceil(phase.left))}: ${title(next.name)}: ${changeHint(part, next)}.`
+        : `Last part: the test ends in ${clock(Math.ceil(phase.left))}.`;
+      if (next && phase.left <= CHANGE_SOON_S) {
+        ref("test-next").classList.add("text-accent-300");
+        ref("test-next").classList.remove("text-neutral-400");
+      }
+    }
+
+    // Buttons: Run needs a running stream; Stop while it runs.
+    const streamOk = streamStatus(state) === "ok";
+    show("test-start", !running);
+    show("test-stop", running);
+    ref("test-start-label").textContent = test.status === "idle" ? "Run test" : "Run test again";
+    ref("test-start").disabled = busy || !streamOk;
+    ref("test-stop").disabled = busy;
+    ref("test-blocked").textContent = running || streamOk ? ""
+      : "The stream is not connected; the test can start once it is.";
+  }
+
+  /** Run (or rerun) the test; the AudioContext is made here because browsers only allow audio after a click. */
+  function runTest() {
+    if (!audio && typeof AudioContext !== "undefined") {
+      try {
+        audio = new AudioContext();
+      } catch (error) {
+        console.warn("dashboard: no audio for the test beeps", error);
+      }
+    }
+    audio?.resume?.().catch(() => {});
+    testStage = null;
+    stepRequest(startTest, "test-error");
+  }
+
   // ---- comparison ----
 
   /** Draw a comparison reply (or the error of its request) into the comparison panel. */
@@ -686,8 +905,9 @@ export function mountCalibrate(root, store) {
     }
     ref("compare-size").textContent = `${comparison.windows} test windows`;
     if (comparison.windows === 0) {
-      ref("compare-empty").textContent = "Record at least one test step above to compare the two models "
-        + "on recordings neither of them was trained on.";
+      const running = store.get().calibration?.session?.test?.status === "running";
+      ref("compare-empty").textContent = running ? "The scores appear here as each test part finishes."
+        : "Run the test above to compare the two models on a recording neither of them was trained on.";
       body.replaceChildren();
       ref("compare-note").textContent = "";
       return;
@@ -702,14 +922,14 @@ export function mountCalibrate(root, store) {
     ref("compare-note").textContent = comparisonNote(comparison);
   }
 
-  /** Ask for a new comparison when the done test steps or the model in use change (testing stage only). */
+  /** Ask for a new comparison when the done test parts or the model in use change ("trained" stage only). */
   function updateComparison(state, session) {
-    if (!testing(session)) {
+    if (session?.stage !== "trained") {
       compareKey = null;
       return;
     }
     const done = session.tests.filter((s) => s.status === "done").map((s) => `${s.name}:${s.windows}`);
-    const key = [session.started_at, state.model ? state.model.label : "", ...done].join("|");
+    const key = [session.started_at, state.model ? state.model.label : "", session.test?.status ?? "", ...done].join("|");
     if (key === compareKey) return;
     compareKey = key;
     const seq = ++compareSeq;
@@ -727,6 +947,8 @@ export function mountCalibrate(root, store) {
     ref("loading").hidden = cal !== null;
     ref("setup").hidden = cal === null || session !== null;
     ref("session").hidden = stage !== "recording" && stage !== "trained";
+    ref("step-ui").hidden = stage !== "recording";
+    ref("test-ui").hidden = stage !== "trained";
     ref("test-intro").hidden = stage !== "trained";
     ref("compare").hidden = stage !== "trained";
     ref("training").hidden = stage !== "training";
@@ -745,7 +967,7 @@ export function mountCalibrate(root, store) {
       const steps = cal.recipe.steps;
       ref("recipe-kicker").textContent = stage === "trained" ? "TEST · OPTIONAL" : "RECIPE";
       ref("total").textContent = !steps.length ? ""
-        : stage === "trained" ? `${duration(cal.recipe.test_s)} of test recording in total`
+        : stage === "trained" && session.test ? `${clock(session.test.total_s)} of test recording in total`
           : `${duration(cal.recipe.record_s)} of recording in total`;
     }
     if (session === null) {
@@ -753,24 +975,28 @@ export function mountCalibrate(root, store) {
       viewed = null;
       endCountdown();
     } else {
-      const key = `${session.started_at}:${testing(session) ? "tests" : "clips"}`;
-      if (key !== sessionKey) {                          // a new (or reloaded) session, or the test steps begin
+      const key = `${session.started_at}:${stage === "trained" ? "tests" : "clips"}`;
+      if (key !== sessionKey) {                          // a new (or reloaded) session, or the test begins
         sessionKey = key;
         viewed = firstOpenStep(session);
         endCountdown();
+        testStage = null;
         showError("step-error", "");
+        showError("test-error", "");
         showError("decide-error", "");
       }
-      const recording = activeSteps(session).find((s) => s.status === "recording");
+      const recording = session.steps.find((s) => s.status === "recording");
       if (recording) viewed = recording.name;            // e.g. started from another tab
       if (countdown && streamStatus(state) !== "ok") {
         endCountdown();
         showError("step-error", "The stream was lost during the countdown. Start the step again.");
       }
-      renderStep(state, session);
+      if (stage === "recording") renderStep(state, session);
+      if (stage === "trained" && session.test) renderTest(state, session);
       renderFinish(state, session);
       renderChoice(state, session);
     }
+    syncTestTimer(stage === "trained" && session.test?.status === "running");
     updateComparison(state, session);
     if (cal) renderRows(state, session);
     updateForm();
@@ -838,8 +1064,10 @@ export function mountCalibrate(root, store) {
     }
   });
   ref("skip-step").addEventListener("click", () => stepRequest(() => skipStep(viewed)));
+  ref("test-start").addEventListener("click", runTest);
+  ref("test-stop").addEventListener("click", () => stepRequest(stopTest, "test-error"));
   ref("next-step").addEventListener("click", () => {
-    const steps = activeSteps(store.get().calibration.session);
+    const steps = store.get().calibration.session.steps;
     const index = steps.findIndex((s) => s.name === viewed);
     viewed = steps[Math.min(index + 1, steps.length - 1)].name;
     showError("step-error", "");

@@ -149,28 +149,42 @@ def test_discard_step_forgets_the_step_and_its_baseline():
         recorder.discard_step("dancing")
 
 
-def test_held_out_recorder_keeps_raw_windows_inside_each_step():
-    steps = [ClipStep("empty room", 0, 60.0), ClipStep("1 person walking", 1, 60.0)]
-    recorder = HeldOutRecorder(steps)
-    recorder.start_step("1 person walking", start_s=100.0)
-    assert not recorder.add(fake_window(97.5))                       # began before the step
-    kept = [fake_window(100.0 + 2.5 * k, seed=k) for k in range(23)]
-    assert all(recorder.add(w) for w in kept) and not recorder.step_complete
-    assert not recorder.add(fake_window(157.5)) and recorder.step_complete   # reaches the end: not kept
-    bad = fake_window(200.0)
+def test_held_out_script_keeps_settled_windows_of_each_part():
+    empty, walk = ClipStep("empty room", 0, 60.0), ClipStep("1 person walking", 1, 60.0)
+    recorder = HeldOutRecorder([empty, walk], settle_s=10.0)
+    assert [(p.start_s, p.scored_from_s, p.end_s) for p in recorder.parts] == [(0.0, 10.0, 60.0), (60.0, 70.0, 120.0)]
+    assert recorder.total_s == 120.0 and recorder.add(fake_window(10.0)) is None    # not started: nothing kept
+
+    recorder.start(100.0)                                            # parts: 100-160 (scored from 110), 160-220
+    assert recorder.add(fake_window(107.5)) is None                  # still settling
+    kept_empty = [fake_window(110.0 + 2.5 * k, seed=k) for k in range(19)]   # starts 110 .. 155, ends < 160
+    assert all(recorder.add(w).step == empty for w in kept_empty)
+    assert recorder.add(fake_window(157.5)) is None                  # crosses the change at 160
+    assert recorder.add(fake_window(160.0)) is None                  # settling time of the next part
+    bad = fake_window(180.0)
     bad.samples[0, 0] = np.nan
-    recorder.start_step("empty room", start_s=200.0)
     with pytest.raises(ValueError):
         recorder.add(bad)
-    assert recorder.windows_recorded() == {"1 person walking": 23, "empty room": 0}
-    [(step, windows)] = recorder.recorded()                          # steps without windows are left out
-    assert step.count == 1 and windows == kept
-    recorder.discard_step("1 person walking")
-    assert recorder.recorded() == [] and recorder.active_step is not None   # another step stays active
-    with pytest.raises(CalibrationError):
-        HeldOutRecorder([ClipStep("empty room", 0, 60.0, also_baseline=True)])
+    assert recorder.add(fake_window(170.0)).step == walk
+    assert recorder.running and not recorder.complete
+    assert recorder.add(fake_window(217.5)) is None                  # ends after 220: the script is complete
+    assert recorder.complete and not recorder.running and recorder.add(fake_window(170.0)) is None
+    assert recorder.windows_recorded() == {"empty room": 19, "1 person walking": 1}
+
+    recorder.discard_part("1 person walking")
+    [(step, windows)] = recorder.recorded()                          # parts without windows are left out
+    assert step == empty and windows == kept_empty
+    recorder.start(500.0)                                            # a rerun starts from nothing
+    assert recorder.recorded() == [] and recorder.running
+    recorder.stop()
+    assert recorder.add(fake_window(520.0)) is None
+
+    with pytest.raises(CalibrationError):                            # a part cannot be the baseline
+        HeldOutRecorder([ClipStep("empty room", 0, 60.0, also_baseline=True)], settle_s=10.0)
+    with pytest.raises(CalibrationError):                            # no window fits after settling
+        HeldOutRecorder([ClipStep("empty room", 0, 14.0)], settle_s=10.0)
     with pytest.raises(KeyError):
-        recorder.start_step("dancing", 0.0)
+        recorder.discard_part("dancing")
 
 
 def test_windows_are_ignored_without_an_active_step():
@@ -188,11 +202,12 @@ def test_finish_rejects_incomplete_clips():
     recorder.start_step("empty room", start_s=WARMUP_S)
     for k in range(40):
         recorder.add(fake_window(WARMUP_S + 2.5 * k, seed=k))
+    with pytest.raises(CalibrationError, match="at least one step with people"):
+        recorder.finish()
     recorder.start_step("1 person walking", start_s=200.0)
     for k in range(12):
         recorder.add(fake_window(200.0 + 2.5 * k, seed=k))
-    with pytest.raises(CalibrationError, match="0, 1 and 2 people"):
-        recorder.finish()
+    assert set(recorder.finish().windows["count"]) == {0, 1}           # no 2 people: allowed
     recorder.start_step("2 people walking", start_s=300.0)
     for k in range(3):
         recorder.add(fake_window(300.0 + 2.5 * k, seed=k))

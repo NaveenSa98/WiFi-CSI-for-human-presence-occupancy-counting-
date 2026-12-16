@@ -46,7 +46,7 @@ from sklearn.ensemble import RandomForestClassifier
 
 from src.realtime.features import FEATURE_NAMES, window_features
 from src.realtime.parse import N_SUBCARRIERS
-from src.realtime.stream import WARMUP_S, WINDOW_SAMPLES, Window
+from src.realtime.stream import FS_OUT, WARMUP_S, WINDOW_SAMPLES, Window
 
 
 CAL_FEATURE = "f_calc_decorr"
@@ -255,8 +255,8 @@ class CalibrationClips:
 class _StepSpans:
     """Which windows belong to the step being recorded: those lying fully inside [start_s, start_s + seconds).
 
-    Shared timing of ClipRecorder (training clips) and HeldOutRecorder (test windows). The step is complete
-    once a window reaching its end arrives; that window is not kept.
+    Step timing of ClipRecorder (one training clip at a time). The step is complete once a window reaching its
+    end arrives; that window is not kept.
     """
 
     def __init__(self, steps: Iterable[ClipStep]) -> None:
@@ -371,9 +371,11 @@ class ClipRecorder(_StepSpans):
     def finish(self) -> CalibrationClips:
         """Check the clips and add f_calc_decorr; CalibrationError if they cannot adapt the models.
 
-        Steps that were never started are allowed (e.g. no 2 people sitting still), but every recorded step
-        needs ``min_step_windows`` windows, the baseline step is required, and 0, 1 and 2 people must all
-        be present. Rows are in recording order (the order the steps were done), as in the notebook.
+        Steps that were never started are allowed (e.g. no 2 people at all), but every recorded step needs
+        ``min_step_windows`` windows, the baseline step is required, and at least one step must have people
+        (with only empty clips the clip weight would pull the models towards "empty" in this place). A count
+        without clips still has its Room A windows, so all three classes are always trained; it is only not
+        adapted to this place. Rows are in recording order (the order the steps were done), as in the notebook.
         """
         self._active = None
         short = {name: len(rows) for name, rows in self._rows.items() if len(rows) < self.min_step_windows}
@@ -383,8 +385,9 @@ class ClipRecorder(_StepSpans):
             raise CalibrationError("the empty-room step (baseline) was not recorded")
         baseline = self._baseline.finish()
         counts = {self.steps[name].count for name in self._rows}
-        if counts != set(COUNT_CLASSES):
-            raise CalibrationError(f"clips must include 0, 1 and 2 people; recorded counts {sorted(counts)}")
+        if not counts & {c for c in COUNT_CLASSES if c > 0}:
+            raise CalibrationError(f"clips must include at least one step with people; recorded counts "
+                                   f"{sorted(counts)}")
 
         windows = pd.DataFrame([row for rows in self._rows.values() for row in rows])
         windows[CAL_FEATURE] = [baseline.decorr_of_level(level)
@@ -392,57 +395,108 @@ class ClipRecorder(_StepSpans):
         return CalibrationClips(baseline=baseline, windows=windows)
 
 
-class HeldOutRecorder(_StepSpans):
-    """Record labelled test windows of a place, kept apart from the training clips and the baseline.
+@dataclass(frozen=True)
+class ScriptPart:
+    """One situation of the held-out test script; times are seconds from the start of the script.
 
-    Same timing as ClipRecorder, but the raw windows are kept (no features): every model to compare
-    computes its own features from them, including f_calc_decorr against its own baseline.
-    No step is a baseline. A redo throws away what the step recorded before.
+    start_s / end_s:  the part's span (parts follow each other without a gap).
+    scored_from_s:    start_s + the settle time: windows starting earlier are not kept, because people are
+                      still changing position then (a window across a change has no single true count).
     """
 
-    def __init__(self, steps: Iterable[ClipStep]) -> None:
+    step: ClipStep
+    start_s: float
+    end_s: float
+    scored_from_s: float
+
+
+class HeldOutRecorder:
+    """Record the held-out test as one scripted run: the situations back to back, in the given order.
+
+    ``start`` begins the script at a stream time; part i then covers [start + offset_i, start + offset_i +
+    seconds). A window is kept for a part if it lies fully inside [start + scored_from_s, start + end_s);
+    the run is complete once a window reaches the end of the last part. The raw windows are kept (no
+    features): every model to compare computes its own, including f_calc_decorr against its own baseline.
+    The windows are kept apart from the training clips; no part is a baseline. The caller is responsible
+    for the room following the script.
+    """
+
+    def __init__(self, steps: Iterable[ClipStep], settle_s: float) -> None:
         steps = list(steps)
         names = [s.name for s in steps]
-        if len(set(names)) != len(names):
-            raise CalibrationError(f"step names must be unique: {names}")
+        if not steps or len(set(names)) != len(names):
+            raise CalibrationError(f"test steps must be at least one, with unique names: {names}")
+        if settle_s < 0:
+            raise CalibrationError("settle_s must be >= 0")
+        window_span_s = (WINDOW_SAMPLES - 1) / FS_OUT
+        parts, offset = [], 0.0
         for s in steps:
-            if s.count not in COUNT_CLASSES or s.seconds <= 0 or s.also_baseline:
-                raise CalibrationError(f"test step {s.name!r}: count must be one of {COUNT_CLASSES}, "
-                                       "seconds > 0, and it cannot be a baseline")
-        super().__init__(steps)
-        self._windows: dict[str, list[Window]] = {}
+            if s.count not in COUNT_CLASSES or s.also_baseline or s.seconds - settle_s <= window_span_s:
+                raise CalibrationError(f"test step {s.name!r}: count must be one of {COUNT_CLASSES}, it cannot "
+                                       f"be a baseline, and a {window_span_s} s window must fit after settling")
+            parts.append(ScriptPart(step=s, start_s=offset, end_s=offset + s.seconds,
+                                    scored_from_s=offset + settle_s))
+            offset += s.seconds
+        self.parts: tuple[ScriptPart, ...] = tuple(parts)
+        self.settle_s = float(settle_s)
+        self.total_s = offset
+        self.start_s: float | None = None
+        self._running = False
+        self._complete = False
+        self._windows: dict[str, list[Window]] = {name: [] for name in names}
 
-    def windows_recorded(self) -> dict[str, int]:
-        """Number of windows kept so far, per step name."""
-        return {name: len(windows) for name, windows in self._windows.items()}
+    @property
+    def running(self) -> bool:
+        """True between ``start`` and the end of the script (or ``stop``)."""
+        return self._running
 
-    def start_step(self, name: str, start_s: float) -> None:
-        """Begin (or redo) step ``name`` at stream time ``start_s``."""
-        self._begin(name, start_s)
-        self._windows.pop(name, None)                    # a redo moves the step to the end of the order
-        self._windows[name] = []
+    @property
+    def complete(self) -> bool:
+        """True once a window reaching the end of the last part has arrived."""
+        return self._complete
 
-    def discard_step(self, name: str) -> None:
-        """Forget everything step ``name`` recorded, as if never started (stops it if active)."""
-        self._forget_active(name)
-        self._windows.pop(name, None)
+    def start(self, start_s: float) -> None:
+        """Begin (or rerun) the script at stream time ``start_s``; a rerun drops every window recorded before."""
+        self.start_s = float(start_s)
+        self._running, self._complete = True, False
+        self._windows = {name: [] for name in self._windows}
 
-    def add(self, window: Window) -> bool:
-        """Offer one window; return True if it lies inside the active step and was kept.
+    def stop(self) -> None:
+        """Stop recording; the windows kept so far stay (the caller decides which parts to trust)."""
+        self._running = False
+
+    def add(self, window: Window) -> ScriptPart | None:
+        """Offer one window; return the part it was kept for, or None if it was not kept.
 
         Raises ValueError (and keeps nothing) for a window of the wrong shape or with NaN/inf values.
         """
-        step = self._take(window)
-        if step is None:
-            return False
-        if window.samples.shape != (WINDOW_SAMPLES, N_SUBCARRIERS) or not np.isfinite(window.samples).all():
-            raise ValueError("test window must be (100, 52) finite values")
-        self._windows[step.name].append(window)
-        return True
+        if not self._running:
+            return None
+        if window.end_s >= self.start_s + self.total_s:
+            self._running, self._complete = False, True
+            return None
+        for part in self.parts:
+            if self.start_s + part.scored_from_s <= window.start_s and window.end_s < self.start_s + part.end_s:
+                if window.samples.shape != (WINDOW_SAMPLES, N_SUBCARRIERS) or not np.isfinite(window.samples).all():
+                    raise ValueError("test window must be (100, 52) finite values")
+                self._windows[part.step.name].append(window)
+                return part
+        return None
+
+    def windows_recorded(self) -> dict[str, int]:
+        """Number of windows kept so far, per part name (every part, in script order)."""
+        return {name: len(windows) for name, windows in self._windows.items()}
+
+    def discard_part(self, name: str) -> None:
+        """Forget the windows of part ``name`` (e.g. too few of them to trust); KeyError if unknown."""
+        if name not in self._windows:
+            raise KeyError(f"unknown test part {name!r}; parts are {list(self._windows)}")
+        self._windows[name] = []
 
     def recorded(self) -> list[tuple[ClipStep, list[Window]]]:
-        """Each step that kept windows with its windows, in recording order (copies of the lists)."""
-        return [(self.steps[name], list(windows)) for name, windows in self._windows.items() if windows]
+        """Each part that kept windows with its windows, in script order (copies of the lists)."""
+        return [(part.step, list(self._windows[part.step.name])) for part in self.parts
+                if self._windows[part.step.name]]
 
 
 # ---------------------------------------------------------------------------------------------

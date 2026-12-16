@@ -6,23 +6,28 @@ Endpoints so far:
                         "health": health message + "pps_history" | None}
     GET /api/history?seconds=600 -> {"threshold": float, "entries": [{"ts", "count", "p_occupied"}, ...]}
     GET  /api/calibration        -> {"recipe": {"error", "steps": [{"name", "count", "seconds", "baseline"}],
-                                                "record_s", "test_s"}, "session": session | None}
+                                                "record_s"}, "session": session | None}
     POST /api/calibration/start  {"place", "room_empty", "overwrite"} -> {"session": session}
     POST /api/calibration/cancel -> {"session": None, "cancelled": bool}   (deletes a trained, unused model)
     POST /api/calibration/step/start {"name"} -> {"session": session}   (also a redo)
     POST /api/calibration/step/stop           -> {"session": session}   (discards the step)
     POST /api/calibration/step/skip  {"name"} -> {"session": session}
-         (the step requests act on the clip steps while "recording" and on the test steps while "trained")
+         (the step requests act on the training steps, stage "recording")
     POST /api/calibration/finish -> {"session": session}   (stage "training"; "trained" arrives on /ws)
+    POST /api/calibration/test/start -> {"session": session}   (runs or reruns the scripted held-out test)
+    POST /api/calibration/test/stop  -> {"session": session}   (done parts are kept)
     GET  /api/calibration/comparison -> {"comparison": ...}  (model in use vs trained model on the test
-                                        steps done so far, see compare.compare_models; 409 "stage" if none)
+                                        parts done so far, see compare.compare_models; 409 "stage" if none)
     POST /api/calibration/use    -> {"session": session}   (moves the trained model into place, puts it in use)
     POST /api/calibration/keep   -> {"session": session}   (deletes the trained model; nothing changes)
-         session = {"place", "overwrite", "started_at", "steps": [step], "tests": [step], "stage",
-                    "finish": {"ok", "problem"}, "decide": {"ok", "problem"}, "train_error", "candidate",
-                    "outcome", "result"}
+         session = {"place", "overwrite", "started_at", "steps": [step], "test": test | None, "tests": [part],
+                    "stage", "finish": {"ok", "problem"}, "decide": {"ok", "problem"}, "train_error",
+                    "candidate", "outcome", "result"}
          step = {"name", "count", "baseline", "status", "windows", "expected", "min_windows", "elapsed_s",
-                 "seconds", "error"}  (calibration.Session.to_json)
+                 "seconds", "error"}
+         test = {"status", "elapsed_s", "total_s", "lead_in_s", "settle_s", "error"}
+         part = {"name", "count", "status", "windows", "expected", "min_windows", "elapsed_s", "seconds",
+                 "at_s", "scored_from_s", "error"}  (calibration.Session.to_json)
          refusals: 404/409/422/500/503 with detail {"code", "message"} (calibration.Refused)
     WS  /ws         -> one JSON message per window (engine.py), one health message per second (health.py)
                        and {"type": "calibration", "session": session | None} after every calibration change,
@@ -305,9 +310,26 @@ def create_app(model_dir: str | Path = DEFAULT_MODEL_DIR, public_dir: Path = PUB
         except Refused as refused:
             raise refused_reply(refused) from refused
 
+    @app.post("/api/calibration/test/start")
+    def start_test() -> dict[str, Any]:
+        """Run (or rerun) the scripted held-out test from the current stream time."""
+        try:
+            position = engine.stream_position if engine is not None else None
+            return {"session": calibration.start_test(position, stream_ok())}
+        except Refused as refused:
+            raise refused_reply(refused) from refused
+
+    @app.post("/api/calibration/test/stop")
+    def stop_test() -> dict[str, Any]:
+        """Stop the running test (the parts already done stay)."""
+        try:
+            return {"session": calibration.stop_test()}
+        except Refused as refused:
+            raise refused_reply(refused) from refused
+
     @app.get("/api/calibration/comparison")
     def get_comparison() -> dict[str, Any]:
-        """The model in use vs the trained model on the test steps recorded so far (compare.py)."""
+        """The model in use vs the trained model on the test parts recorded so far (compare.py)."""
         try:
             candidate, candidate_info, recorded = calibration.test_material()
         except Refused as refused:

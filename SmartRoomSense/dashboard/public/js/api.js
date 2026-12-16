@@ -43,8 +43,8 @@ export const getState = () => getJson("/api/state");
 /** Recent window results: {threshold, entries: [{ts, count, p_occupied}, ...]} (oldest first). */
 export const getHistory = (seconds) => getJson(`/api/history?seconds=${seconds}`);
 
-/** Calibration recipe and session: {recipe: {error, steps: [{name, count, seconds, baseline}], record_s, test_s},
- *  session: {place, stage, steps, tests, finish, decide, candidate, outcome, result, ...} | null}. */
+/** Calibration recipe and session: {recipe: {error, steps: [{name, count, seconds, baseline}], record_s},
+ *  session: {place, stage, steps, test, tests, finish, decide, candidate, outcome, result, ...} | null}. */
 export const getCalibration = () => getJson("/api/calibration");
 
 /** Open a calibration session -> {session}. Refusals throw ApiError with code
@@ -55,7 +55,7 @@ export const startCalibration = (place, roomEmpty, overwrite = false) =>
 /** Discard the session in progress (and a trained model not yet used) -> {session: null, cancelled}. */
 export const cancelCalibration = () => postJson("/api/calibration/cancel");
 
-/** Start (or redo) a step now -> {session}: a clip step while recording, a test step once trained.
+/** Start (or redo) a training step now -> {session}.
  *  Refusals: "session" | "step" | "busy" | "stream" | "training". */
 export const startStep = (name) => postJson("/api/calibration/step/start", { name });
 
@@ -69,7 +69,14 @@ export const skipStep = (name) => postJson("/api/calibration/step/skip", { name 
  *  Refusals: "session" | "finish" (session.finish.problem says why) | "exists". */
 export const finishCalibration = () => postJson("/api/calibration/finish");
 
-/** Model in use vs trained model on the test steps done so far -> {comparison: {windows, skipped, counts_tested,
+/** Run (or rerun) the scripted held-out test from now -> {session} (session.test.status "running").
+ *  Refusals: "session" | "stage" | "busy" | "stream". */
+export const startTest = () => postJson("/api/calibration/test/start");
+
+/** Stop the running test; parts already done are kept -> {session}. Refusals: "session" | "idle". */
+export const stopTest = () => postJson("/api/calibration/test/stop");
+
+/** Model in use vs trained model on the test parts done so far -> {comparison: {windows, skipped, counts_tested,
  *  steps: [{name, count, windows, results: [{presence_ok, count_ok}]}], models: [{role, label,
  *  presence: {balanced_accuracy, missed: {n, of}, false_occupied: {n, of}} | null,
  *  count: {macro_f1, confusion} | null}]}}. Refusals: "session" | "stage". */

@@ -13,16 +13,20 @@ that lie fully inside the step. A step ends as:
 Stopping a step while it records discards it and makes it pending again. Every change is
 published as {"type": "calibration", "session": ...} so all open pages follow it.
 
-Training (7c, 8a): when every step is done or skipped and the done steps cover 0, 1 and 2 people,
+Training (7c, 8a): when every step is done or skipped and at least one done step has people,
 ``finish`` trains the adapted models in a background thread (Room A windows + the clips, see
 src/realtime/calibration.py) and saves them in the staging folder ``places_dir/.<place>.new``.
+Skipped counts (e.g. no 2 people) still come from the Room A windows, only not adapted to this place.
 The new model is loaded there but NOT put in use: the live engine keeps the current model.
 
-Test and choice (8a): after training the user may record held-out test steps (the same situations,
-at most HELD_OUT_STEP_S each) with the same step controls. Their raw windows go to a separate
-``HeldOutRecorder`` and are never used for training or the baseline, so they can show how well
-each model works in this room (8b: ``test_material`` hands them to src/dashboard/compare.py).
-Then the user chooses:
+Test (8c): after training the user may run the held-out test once: one scripted recording of the
+situations recorded for training (HELD_OUT_STEP_S each, back to back, after a LEAD_IN_S countdown).
+The page tells the user when to change; the first SETTLE_S of each part are not scored. A part ends
+"done" (enough windows) or "failed" (stream gaps); a stopped run (by the user, a stream restart or loss)
+keeps its done parts. The raw windows go to a separate ``HeldOutRecorder`` and are never used for
+training or the baseline (8b: ``test_material`` hands them to src/dashboard/compare.py).
+
+Choice (8a): then the user chooses:
     use   the staging folder becomes ``places_dir/<place>`` (an old model of the place is replaced
           only now, and only by a complete one) and the new model is put in use
     keep  the staging folder is deleted; nothing changes
@@ -43,11 +47,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Union
+from typing import Any, Callable
 
-from src.realtime.calibration import (COUNT_CLASSES, MIN_BASELINE_WINDOWS, MIN_STEP_WINDOWS,
-                                      MODEL_CONFIG_FILE, CalibrationClips, CalibrationError, ClipRecorder,
-                                      ClipStep, HeldOutRecorder, Recipe, load_recipe, save_adapted_model)
+from src.realtime.calibration import (MIN_BASELINE_WINDOWS, MIN_STEP_WINDOWS, MODEL_CONFIG_FILE,
+                                      CalibrationClips, CalibrationError, ClipRecorder, ClipStep,
+                                      HeldOutRecorder, Recipe, load_recipe, save_adapted_model)
 from src.realtime.stream import FS_OUT, STEP_SAMPLES, WINDOW_SAMPLES, Window
 
 log = logging.getLogger(__name__)
@@ -59,11 +63,11 @@ PLACE_NAME_RULE = (f"Use 1-{PLACE_NAME_MAX} lowercase letters, digits, '_' or '-
 
 WINDOW_SPAN_S = (WINDOW_SAMPLES - 1) / FS_OUT     # first to last sample of a window: 4.95 s
 HOP_S = STEP_SAMPLES / FS_OUT                     # a new window every 2.5 s
-HELD_OUT_STEP_S = 60.0                            # a test step lasts at most 1 min (about 22 windows)
+HELD_OUT_STEP_S = 60.0                            # a test part lasts at most 1 min
+LEAD_IN_S = 10.0                                  # test countdown: everyone leaves the room for the first part
+SETTLE_S = 10.0                                   # start of each test part that is not scored (people moving)
 
 Message = dict[str, Any]
-Recorder = Union[ClipRecorder, HeldOutRecorder]
-PEOPLE = {0: "an empty room", 1: "1 person", 2: "2 people"}
 
 # load_candidate(staging folder, final folder) -> (loaded model, how the page names it at the final folder)
 CandidateLoader = Callable[[Path, Path], tuple[Any, dict[str, Any]]]
@@ -82,13 +86,13 @@ class Refused(Exception):
     "source"   the dashboard has no packet source to record from (raised by app.py)
     "session"  no session is in progress
     "step"     no such step
-    "busy"     a step is recording (stop it first)
-    "idle"     no step is recording
-    "stream"   the stream is not running, so a step cannot start
+    "busy"     a step or the test is recording (stop it first)
+    "idle"     no step / no test is recording
+    "stream"   the stream is not running, so a step or the test cannot start
     "baseline" the empty-room step cannot be skipped
     "finish"   the clips are not ready for training (the message says what is missing)
-    "training" no step can change now (training is running, or the session is done)
-    "stage"    use / keep is only possible once the model is trained and not yet chosen
+    "training" no step can change now (training is running, the model is trained, or the session is done)
+    "stage"    the test, use and keep are only possible once the model is trained and not yet chosen
     "use"      the trained model could not be moved into place or put in use (a server-side failure)
     """
 
@@ -106,7 +110,7 @@ def place_name_error(name: str) -> str | None:
 
 
 def expected_windows(seconds: float) -> int:
-    """Windows that usually fit fully inside a step of ``seconds`` (22 for 60 s, 46 for 120 s).
+    """Windows that usually fit fully inside a span of ``seconds`` (22 for 60 s, 46 for 120 s).
 
     Starts lie on a 2.5 s grid and must be in [start, start + seconds - 4.95), so the true number
     is this or one more, depending on where the grid falls; stream gaps make it fewer.
@@ -120,21 +124,21 @@ def min_windows(step: ClipStep) -> int:
 
 
 def held_out_steps(steps: tuple[ClipStep, ...]) -> tuple[ClipStep, ...]:
-    """Test steps: the recipe's situations, at most HELD_OUT_STEP_S each, none of them a baseline."""
+    """Test parts: the given situations, at most HELD_OUT_STEP_S each, none of them a baseline."""
     return tuple(ClipStep(name=s.name, count=s.count, seconds=min(s.seconds, HELD_OUT_STEP_S))
                  for s in steps)
 
 
 @dataclass
 class StepState:
-    """Where one step stands.
+    """Where one training step or test part stands.
 
-    status:     "pending" | "recording" | "done" | "failed" | "skipped"
-    windows:    windows kept for the step (0 once discarded).
-    elapsed_s:  stream seconds of the step covered by windows so far (0 .. step seconds).
+    status:     "pending" | "recording" | "done" | "failed" | "skipped" (training steps only)
+    windows:    windows kept (0 once discarded).
+    elapsed_s:  stream seconds of the step covered so far (0 .. step seconds).
     error:      why the step failed, else None.
-    generation: stream generation the recording started in (window times belong to it).
-    start_s:    stream time the recording started at.
+    generation: stream generation the recording started in (training steps; window times belong to it).
+    start_s:    stream time the recording started at (training steps).
     """
 
     status: str = "pending"
@@ -145,16 +149,22 @@ class StepState:
     start_s: float = 0.0
 
 
-def _steps_json(states: dict[str, StepState], recorder: Recorder) -> list[dict[str, Any]]:
-    """Steps of one phase (training clips or test) as the page shows them."""
-    steps = []
-    for name, state in states.items():
-        step = recorder.steps[name]
-        steps.append({"name": name, "count": step.count, "baseline": step.also_baseline,
-                      "status": state.status, "windows": state.windows,
-                      "expected": expected_windows(step.seconds), "min_windows": min_windows(step),
-                      "elapsed_s": round(state.elapsed_s, 2), "seconds": step.seconds, "error": state.error})
-    return steps
+@dataclass
+class TestRun:
+    """The scripted held-out test.
+
+    status:     "idle" (never run) | "running" | "finished" (the script ended) | "stopped" (see error).
+    generation: stream generation the run started in.
+    pressed_s:  stream time the run was started (the LEAD_IN_S countdown begins here).
+    elapsed_s:  stream seconds since then, countdown included (0 .. LEAD_IN_S + script length).
+    error:      why the run stopped early, else None.
+    """
+
+    status: str = "idle"
+    generation: int = -1
+    pressed_s: float = 0.0
+    elapsed_s: float = 0.0
+    error: str | None = None
 
 
 @dataclass
@@ -165,11 +175,13 @@ class Session:
     overwrite:  the user agreed to replace a saved model of this place (done only on "use").
     started_at: wall-clock start, ms since the epoch.
     recorder:   collects the training clip windows of the recipe steps.
-    tester:     collects the held-out test windows (never used for training or the baseline).
     steps:      state of each recipe step, in recipe order.
-    tests:      state of each test step, in recipe order.
-    stage:      "recording" (clip steps can change) | "training" | "trained" (test steps can change,
-                the user chooses) | "done".
+    tester:     the held-out test script, made when training succeeds (the situations recorded for
+                training); its windows are never used for training or the baseline.
+    tests:      state of each test part, in script order.
+    test_run:   the scripted test run.
+    stage:      "recording" (clip steps can change) | "training" | "trained" (the test can run, the user
+                chooses) | "done".
     train_error: why the last training failed, else None.
     candidate:  the trained model as the page names it at its final folder, once trained.
     candidate_dir: folder holding the trained model (staging; the final folder once moved there).
@@ -182,9 +194,10 @@ class Session:
     overwrite: bool
     started_at: int
     recorder: ClipRecorder
-    tester: HeldOutRecorder
     steps: dict[str, StepState] = field(default_factory=dict)
+    tester: HeldOutRecorder | None = None
     tests: dict[str, StepState] = field(default_factory=dict)
+    test_run: TestRun = field(default_factory=TestRun)
     stage: str = "recording"
     train_error: str | None = None
     candidate: dict[str, Any] | None = None
@@ -193,21 +206,15 @@ class Session:
     outcome: str | None = None
     result: dict[str, Any] | None = None
 
-    def phase(self) -> tuple[dict[str, StepState], Recorder] | None:
-        """The steps that can be recorded now and their recorder: the clips while "recording",
-        the test steps while "trained", else None."""
-        if self.stage == "recording":
-            return self.steps, self.recorder
-        if self.stage == "trained":
-            return self.tests, self.tester
-        return None
-
     def recording(self) -> str | None:
-        """Name of the step being recorded (in the current phase), or None."""
-        phase = self.phase()
-        if phase is None:
+        """Name of the training step being recorded, or None."""
+        if self.stage != "recording":
             return None
-        return next((name for name, s in phase[0].items() if s.status == "recording"), None)
+        return next((name for name, s in self.steps.items() if s.status == "recording"), None)
+
+    def testing(self) -> bool:
+        """True while the scripted test runs."""
+        return self.stage == "trained" and self.test_run.status == "running"
 
     def finish_problem(self) -> str | None:
         """Why the clips cannot be trained now, or None if they can (no side effects)."""
@@ -223,19 +230,16 @@ class Session:
         open_steps = [name for name, s in self.steps.items() if s.status not in ("done", "skipped")]
         if open_steps:
             return "Record or skip: " + ", ".join(open_steps) + "."
-        counts = {self.recorder.steps[name].count for name, s in self.steps.items() if s.status == "done"}
-        missing = [PEOPLE[c] for c in COUNT_CLASSES if c not in counts]
-        if missing:
-            return "Record at least one step with " + " and ".join(missing) + "."
+        if not any(s.status == "done" and self.recorder.steps[name].count > 0 for name, s in self.steps.items()):
+            return "Record at least one step with people."
         return None
 
     def decide_problem(self) -> str | None:
         """Why the user cannot choose to use or keep a model now, or None if they can."""
         if self.stage != "trained":
             return "There is no trained model waiting for a choice."
-        busy = self.recording()
-        if busy is not None:
-            return f"Wait for '{busy}' to finish."
+        if self.testing():
+            return "The test is running; wait for it to end or stop it."
         return None
 
     def to_json(self) -> dict[str, Any]:
@@ -243,10 +247,43 @@ class Session:
         problem = self.finish_problem()
         decide = self.decide_problem()
         return {"place": self.place, "overwrite": self.overwrite, "started_at": self.started_at,
-                "steps": _steps_json(self.steps, self.recorder), "tests": _steps_json(self.tests, self.tester),
+                "steps": self._steps_json(), "test": self._test_json(), "tests": self._tests_json(),
                 "stage": self.stage, "finish": {"ok": problem is None, "problem": problem},
                 "decide": {"ok": decide is None, "problem": decide}, "train_error": self.train_error,
                 "candidate": self.candidate, "outcome": self.outcome, "result": self.result}
+
+    def _steps_json(self) -> list[dict[str, Any]]:
+        """Training steps as the page shows them."""
+        steps = []
+        for name, state in self.steps.items():
+            step = self.recorder.steps[name]
+            steps.append({"name": name, "count": step.count, "baseline": step.also_baseline,
+                          "status": state.status, "windows": state.windows,
+                          "expected": expected_windows(step.seconds), "min_windows": min_windows(step),
+                          "elapsed_s": round(state.elapsed_s, 2), "seconds": step.seconds, "error": state.error})
+        return steps
+
+    def _tests_json(self) -> list[dict[str, Any]]:
+        """Test parts as the page shows them; ``at_s`` / ``scored_from_s`` count from pressing Run test."""
+        if self.tester is None:
+            return []
+        parts = []
+        for part in self.tester.parts:
+            state, step = self.tests[part.step.name], part.step
+            parts.append({"name": step.name, "count": step.count, "status": state.status,
+                          "windows": state.windows, "expected": expected_windows(step.seconds - self.tester.settle_s),
+                          "min_windows": MIN_STEP_WINDOWS, "elapsed_s": round(state.elapsed_s, 2),
+                          "seconds": step.seconds, "at_s": LEAD_IN_S + part.start_s,
+                          "scored_from_s": LEAD_IN_S + part.scored_from_s, "error": state.error})
+        return parts
+
+    def _test_json(self) -> dict[str, Any] | None:
+        """The test run as the page shows it (None until the model is trained)."""
+        if self.tester is None:
+            return None
+        run = self.test_run
+        return {"status": run.status, "elapsed_s": round(run.elapsed_s, 2), "total_s": LEAD_IN_S + self.tester.total_s,
+                "lead_in_s": LEAD_IN_S, "settle_s": self.tester.settle_s, "error": run.error}
 
 
 class CalibrationManager:
@@ -278,11 +315,10 @@ class CalibrationManager:
     def recipe_json(self) -> dict[str, Any]:
         """Recipe steps for the page: name, people count, seconds, and whether it is the baseline."""
         if self.recipe is None:
-            return {"error": self.recipe_error, "steps": [], "record_s": 0.0, "test_s": 0.0}
+            return {"error": self.recipe_error, "steps": [], "record_s": 0.0}
         steps = [{"name": s.name, "count": s.count, "seconds": s.seconds, "baseline": s.also_baseline}
                  for s in self.recipe.steps]
-        return {"error": None, "steps": steps, "record_s": sum(s.seconds for s in self.recipe.steps),
-                "test_s": sum(s.seconds for s in held_out_steps(self.recipe.steps))}
+        return {"error": None, "steps": steps, "record_s": sum(s.seconds for s in self.recipe.steps)}
 
     def place_dir(self, place: str) -> Path:
         """Folder of a place's adapted model (``place`` must already be a valid name)."""
@@ -325,13 +361,10 @@ class CalibrationManager:
             if self.place_exists(place) and not overwrite:
                 raise Refused("exists", f"A model for '{place}' is already saved. "
                                         "Overwrite it, or choose another name.")
-            tests = held_out_steps(self.recipe.steps)
             self._session = Session(place=place, overwrite=overwrite,
                                     started_at=int(self._clock() * 1000),
                                     recorder=ClipRecorder(self.recipe.steps),
-                                    tester=HeldOutRecorder(tests),
-                                    steps={s.name: StepState() for s in self.recipe.steps},
-                                    tests={s.name: StepState() for s in tests})
+                                    steps={s.name: StepState() for s in self.recipe.steps})
             snapshot = self._session.to_json()
             self._send(snapshot)
         return snapshot
@@ -353,23 +386,23 @@ class CalibrationManager:
                 self._send(None)
         return session is not None
 
-    # ---- steps (the clip steps while "recording", the test steps while "trained") ----
+    # ---- training steps (stage "recording") ----
 
     def start_step(self, name: str, position: tuple[int, float] | None, stream_ok: bool) -> dict[str, Any]:
         """Start (or redo) step ``name`` at the stream ``position`` (generation, stream time).
 
-        Refused unless a session can record steps now, no step is recording, and the stream is running.
+        Refused unless the session records clips now, no step is recording, and the stream is running.
         """
         with self._lock:
-            session, states, recorder = self._need_steps()
-            state = self._need_step(states, name)
+            session = self._need_clips()
+            state = self._need_step(session, name)
             busy = session.recording()
             if busy is not None:
                 raise Refused("busy", f"'{busy}' is recording; stop it first.")
             if not stream_ok or position is None:
                 raise Refused("stream", "The stream is not running; wait until it is connected.")
             generation, start_s = position
-            recorder.start_step(name, start_s)                     # a redo drops the earlier windows
+            session.recorder.start_step(name, start_s)             # a redo drops the earlier windows
             state.status, state.windows, state.elapsed_s, state.error = "recording", 0, 0.0, None
             state.generation, state.start_s = generation, start_s
             snapshot = session.to_json()
@@ -379,12 +412,12 @@ class CalibrationManager:
     def stop_step(self) -> dict[str, Any]:
         """Stop the step being recorded; what it recorded is discarded and it is pending again."""
         with self._lock:
-            session, states, recorder = self._need_steps()
+            session = self._need_clips()
             name = session.recording()
             if name is None:
                 raise Refused("idle", "No step is recording.")
-            recorder.discard_step(name)
-            states[name] = StepState()
+            session.recorder.discard_step(name)
+            session.steps[name] = StepState()
             snapshot = session.to_json()
             self._send(snapshot)
         return snapshot
@@ -392,56 +425,158 @@ class CalibrationManager:
     def skip_step(self, name: str) -> dict[str, Any]:
         """Skip step ``name`` (discarding anything it recorded); the empty-room clip cannot be skipped."""
         with self._lock:
-            session, states, recorder = self._need_steps()
-            state = self._need_step(states, name)
-            if recorder.steps[name].also_baseline:
+            session = self._need_clips()
+            state = self._need_step(session, name)
+            if session.recorder.steps[name].also_baseline:
                 raise Refused("baseline", "The empty-room step is also the baseline; it cannot be skipped.")
             if state.status == "recording":
                 raise Refused("busy", f"'{name}' is recording; stop it first.")
-            recorder.discard_step(name)
-            states[name] = StepState(status="skipped")
+            session.recorder.discard_step(name)
+            session.steps[name] = StepState(status="skipped")
             snapshot = session.to_json()
             self._send(snapshot)
         return snapshot
 
-    def on_window(self, window: Window, generation: int) -> None:
-        """Engine thread: offer a window to the step being recorded and finish the step at its end."""
+    # ---- the scripted held-out test (stage "trained") ----
+
+    def start_test(self, position: tuple[int, float] | None, stream_ok: bool) -> dict[str, Any]:
+        """Run (or rerun) the test script from the stream ``position``: LEAD_IN_S of countdown, then the parts.
+
+        A rerun drops every test window recorded before. Refused unless the model is trained and not yet
+        chosen, the test is not already running, and the stream is running.
+        """
         with self._lock:
-            session = self._session
-            name = session.recording() if session is not None else None
-            if name is None:
-                return
-            states, recorder = session.phase()
-            state = states[name]
-            step = recorder.steps[name]
-            if generation != state.generation:
-                self._fail(states, recorder, name, "The stream restarted during this step "
-                                                   "(ESP32 reset, outage, or a new replay file). Redo it.")
-            else:
-                try:
-                    recorder.add(window)
-                except ValueError as exc:                    # e.g. a NaN window: skip it, keep recording
-                    log.warning("calibration window skipped: %s", exc)
-                state.windows = recorder.windows_recorded().get(name, 0)
-                state.elapsed_s = min(step.seconds, max(0.0, window.end_s - state.start_s))
-                if recorder.step_complete:
-                    self._complete(states, recorder, name)
+            session = self._need_session()
+            if session.stage != "trained" or session.tester is None:
+                raise Refused("stage", "The test runs once the model is trained, before you choose.")
+            if session.testing():
+                raise Refused("busy", "The test is already running.")
+            if not stream_ok or position is None:
+                raise Refused("stream", "The stream is not running; wait until it is connected.")
+            generation, pressed_s = position
+            session.tester.start(pressed_s + LEAD_IN_S)
+            session.tests = {name: StepState() for name in session.tests}
+            session.test_run = TestRun(status="running", generation=generation, pressed_s=pressed_s)
             snapshot = session.to_json()
             self._send(snapshot)
+        return snapshot
+
+    def stop_test(self) -> dict[str, Any]:
+        """Stop the running test; the parts already done are kept, the part in progress is dropped."""
+        with self._lock:
+            session = self._need_session()
+            if not session.testing():
+                raise Refused("idle", "The test is not running.")
+            self._end_test(session, "You stopped the test.")
+            snapshot = session.to_json()
+            self._send(snapshot)
+        return snapshot
+
+    # ---- windows and stream health (engine and health threads) ----
+
+    def on_window(self, window: Window, generation: int) -> None:
+        """Engine thread: hand a window to the training step or the test being recorded."""
+        with self._lock:
+            session = self._session
+            if session is None:
+                return
+            if session.recording() is not None:
+                self._clip_window(session, window, generation)
+            elif session.testing():
+                self._test_window(session, window, generation)
+            else:
+                return
+            self._send(session.to_json())
 
     def check_stream(self, stream_ok: bool) -> None:
-        """Fail the step being recorded if the stream stopped (called with every health tick)."""
+        """Fail the step or stop the test being recorded if the stream stopped (called with every health tick)."""
         if stream_ok:
             return
         with self._lock:
             session = self._session
-            name = session.recording() if session is not None else None
-            if name is None:
+            if session is None:
                 return
-            states, recorder = session.phase()
-            self._fail(states, recorder, name, "The stream was lost during this step. Redo it.")
-            snapshot = session.to_json()
-            self._send(snapshot)
+            name = session.recording()
+            if name is not None:
+                self._fail(session, name, "The stream was lost during this step. Redo it.")
+            elif session.testing():
+                self._end_test(session, "The stream was lost during the test.")
+            else:
+                return
+            self._send(session.to_json())
+
+    def _clip_window(self, session: Session, window: Window, generation: int) -> None:
+        """Offer a window to the training step being recorded and finish the step at its end."""
+        name = session.recording()
+        state = session.steps[name]
+        step = session.recorder.steps[name]
+        if generation != state.generation:
+            self._fail(session, name, "The stream restarted during this step "
+                                      "(ESP32 reset, outage, or a new replay file). Redo it.")
+            return
+        try:
+            session.recorder.add(window)
+        except ValueError as exc:                            # e.g. a NaN window: skip it, keep recording
+            log.warning("calibration window skipped: %s", exc)
+        state.windows = session.recorder.windows_recorded().get(name, 0)
+        state.elapsed_s = min(step.seconds, max(0.0, window.end_s - state.start_s))
+        if session.recorder.step_complete:
+            self._complete(session, name)
+
+    def _test_window(self, session: Session, window: Window, generation: int) -> None:
+        """Offer a window to the test script and move the parts along with the stream time."""
+        run, tester = session.test_run, session.tester
+        if generation != run.generation:
+            self._end_test(session, "The stream restarted during the test (ESP32 reset, outage, or a new "
+                                    "replay file).")
+            return
+        try:
+            tester.add(window)
+        except ValueError as exc:
+            log.warning("test window skipped: %s", exc)
+        run.elapsed_s = min(LEAD_IN_S + tester.total_s, max(0.0, window.end_s - run.pressed_s))
+        self._update_parts(session, window.end_s)
+        if tester.complete:
+            run.status = "finished"
+
+    def _update_parts(self, session: Session, now_s: float) -> None:
+        """Bring each test part up to stream time ``now_s``: it records once begun and ends at its end.
+
+        A window ending at or after a part's end arrives after all the part's windows (windows come in time
+        order), so the part is final then: done with enough windows, else failed and its windows dropped.
+        """
+        tester = session.tester
+        counts = tester.windows_recorded()
+        for part in tester.parts:
+            name = part.step.name
+            state = session.tests[name]
+            if state.status not in ("pending", "recording"):
+                continue
+            begin_s, end_s = tester.start_s + part.start_s, tester.start_s + part.end_s
+            state.windows = counts[name]
+            state.elapsed_s = min(part.step.seconds, max(0.0, now_s - begin_s))
+            if now_s >= end_s:
+                if state.windows >= MIN_STEP_WINDOWS:
+                    state.status = "done"
+                else:
+                    self._fail_part(session, name, f"Only {state.windows} windows were recorded (need "
+                                                   f"{MIN_STEP_WINDOWS}): the stream had gaps.")
+            elif now_s >= begin_s:
+                state.status = "recording"
+
+    def _end_test(self, session: Session, reason: str) -> None:
+        """Stop the test early: done parts stay, the part in progress is dropped, later parts stay pending."""
+        session.tester.stop()
+        for name, state in session.tests.items():
+            if state.status == "recording":
+                self._fail_part(session, name, f"Not finished: {reason}")
+        session.test_run.status, session.test_run.error = "stopped", reason
+
+    @staticmethod
+    def _fail_part(session: Session, name: str, reason: str) -> None:
+        """Mark a test part failed and drop its windows (it is not scored)."""
+        session.tester.discard_part(name)
+        session.tests[name] = StepState(status="failed", error=reason)
 
     # ---- training ----
 
@@ -489,6 +624,11 @@ class CalibrationManager:
                     self._send(session.to_json())
             return
         with self._lock:
+            # The test covers the situations recorded for training (a skipped one cannot be acted out either).
+            recorded = [session.recorder.steps[name] for name, s in session.steps.items() if s.status == "done"]
+            session.tester = HeldOutRecorder(held_out_steps(tuple(recorded)), settle_s=SETTLE_S)
+            session.tests = {part.step.name: StepState() for part in session.tester.parts}
+            session.test_run = TestRun()
             session.stage = "trained"
             session.candidate, session.candidate_dir, session.candidate_model = info, staging, model
             if self._session is session:
@@ -533,11 +673,11 @@ class CalibrationManager:
 
     def test_material(self) -> tuple[Any, dict[str, Any], list[tuple[ClipStep, list[Window]]]]:
         """What a comparison needs, as one consistent snapshot: the trained model, how the page names it,
-        and the test steps done so far with their windows. Refused ("stage") unless the session is
-        "trained"; a step still recording is left out (its windows are not final)."""
+        and the test parts done so far with their windows. Refused ("stage") unless the session is
+        "trained"; a part still recording is left out (its windows are not final)."""
         with self._lock:
             session = self._need_session()
-            if session.stage != "trained":
+            if session.stage != "trained" or session.tester is None:
                 raise Refused("stage", "There is no trained model to compare.")
             done = {name for name, s in session.tests.items() if s.status == "done"}
             recorded = [(step, windows) for step, windows in session.tester.recorded() if step.name in done]
@@ -594,18 +734,19 @@ class CalibrationManager:
     # ---- helpers (called with the lock held) ----
 
     def _need_session(self) -> Session:
+        """The session in progress; refused if there is none."""
         if self._session is None:
             raise Refused("session", "No calibration is in progress.")
         return self._session
 
-    def _need_steps(self) -> tuple[Session, dict[str, StepState], Recorder]:
-        """The session with the steps that can be recorded now; refused while training or when done."""
+    def _need_clips(self) -> Session:
+        """The session, if its training steps can change now (stage "recording")."""
         session = self._need_session()
-        phase = session.phase()
-        if phase is None:
-            reason = "training is running." if session.stage == "training" else "this calibration is finished."
+        if session.stage != "recording":
+            reason = {"training": "training is running.",
+                      "trained": "the model is already trained."}.get(session.stage, "this calibration is finished.")
             raise Refused("training", f"The steps cannot change: {reason}")
-        return session, phase[0], phase[1]
+        return session
 
     def _need_choice(self) -> Session:
         """The session, if the user can choose to use or keep its trained model now."""
@@ -623,28 +764,29 @@ class CalibrationManager:
                                     "Move that folder away and try again (the recordings are kept).")
 
     @staticmethod
-    def _need_step(states: dict[str, StepState], name: str) -> StepState:
-        if name not in states:
+    def _need_step(session: Session, name: str) -> StepState:
+        """State of training step ``name``; refused if there is no such step."""
+        if name not in session.steps:
             raise Refused("step", f"Unknown step '{name}'.")
-        return states[name]
+        return session.steps[name]
 
     @staticmethod
-    def _complete(states: dict[str, StepState], recorder: Recorder, name: str) -> None:
-        """The step reached its end: done if it kept enough windows, else failed."""
-        recorder.stop_step()
-        state = states[name]
-        needed = min_windows(recorder.steps[name])
+    def _complete(session: Session, name: str) -> None:
+        """The training step reached its end: done if it kept enough windows, else failed."""
+        session.recorder.stop_step()
+        state = session.steps[name]
+        needed = min_windows(session.recorder.steps[name])
         if state.windows < needed:
-            CalibrationManager._fail(states, recorder, name, f"Only {state.windows} windows were recorded "
-                                                             f"(need {needed}): the stream had gaps. Redo it.")
+            CalibrationManager._fail(session, name, f"Only {state.windows} windows were recorded "
+                                                    f"(need {needed}): the stream had gaps. Redo it.")
         else:
             state.status = "done"
 
     @staticmethod
-    def _fail(states: dict[str, StepState], recorder: Recorder, name: str, reason: str) -> None:
-        """Mark the step failed and discard what it recorded."""
-        recorder.discard_step(name)
-        states[name] = StepState(status="failed", error=reason)
+    def _fail(session: Session, name: str, reason: str) -> None:
+        """Mark the training step failed and discard what it recorded."""
+        session.recorder.discard_step(name)
+        session.steps[name] = StepState(status="failed", error=reason)
 
     def _send(self, session_json: dict[str, Any] | None) -> None:
         """Publish the session. Called with the lock held, so messages leave in the order of the

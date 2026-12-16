@@ -538,7 +538,7 @@ def test_calibration_manager_start_cancel_and_overwrite(tmp_path):
     assert recipe["error"] is None
     assert [s["count"] for s in recipe["steps"]] == [0, 1, 1, 2, 2]
     assert [s["baseline"] for s in recipe["steps"]] == [True, False, False, False, False]
-    assert recipe["record_s"] == 360.0 and recipe["test_s"] == 300.0      # test steps: 1 min each
+    assert recipe["record_s"] == 360.0
 
     assert refused_code(lambda: manager.start("Kitchen", room_empty=True)) == "name"
     assert refused_code(lambda: manager.start("kitchen", room_empty=False)) == "empty"
@@ -566,7 +566,7 @@ def test_calibration_manager_start_cancel_and_overwrite(tmp_path):
 def test_broken_recipe_refuses_calibration(tmp_path):
     manager = CalibrationManager(tmp_path / "no_recipe", tmp_path)
     assert manager.recipe is None and "cannot read the calibration recipe" in manager.recipe_error
-    assert manager.recipe_json() == {"error": manager.recipe_error, "steps": [], "record_s": 0.0, "test_s": 0.0}
+    assert manager.recipe_json() == {"error": manager.recipe_error, "steps": [], "record_s": 0.0}
     assert refused_code(lambda: manager.start("kitchen", room_empty=True)) == "recipe"
 
 
@@ -779,19 +779,31 @@ def test_step_recorded_end_to_end_from_a_live_replay(tmp_path):
 
 
 
-# ---- features 7c + 8a: train into staging, optional test recording, use or keep -------------
+# ---- features 7c + 8a + 8c: train into staging, optional scripted test, use or keep -----------
 
-def record_step(manager, name, n_windows, seed=0, test=False):
-    """Record clip (or test) step ``name`` with ``n_windows`` fake windows, then the window that ends it."""
-    session = manager.session
-    seconds = (session.tester if test else session.recorder).steps[name].seconds
+def record_step(manager, name, n_windows, seed=0):
+    """Record training step ``name`` with ``n_windows`` fake windows, then the window that ends it."""
+    seconds = manager.session.recorder.steps[name].seconds
     start = 1000.0 * (seed + 1)
     manager.start_step(name, (0, start), True)
     for k in range(n_windows):
         manager.on_window(cal_window(start + 2.5 * k, seed=seed + k), 0)
     manager.on_window(cal_window(start + seconds - 2.5), 0)
-    steps = manager.session_json()["tests" if test else "steps"]
-    assert next(s for s in steps if s["name"] == name)["status"] == "done"
+    assert step_of(manager.session_json(), name)["status"] == "done"
+
+
+def run_test(manager, pressed_s=5000.0, until_s=None, generation=0):
+    """Start the scripted test at stream time ``pressed_s`` and feed a window every 2.5 s, up to the window
+    that ends the script (or the last window starting at or before ``until_s``)."""
+    manager.start_test((generation, pressed_s), True)
+    stop_s = pressed_s + manager.session_json()["test"]["total_s"] if until_s is None else until_s
+    for k in range(int((stop_s - pressed_s) / 2.5) + 1):
+        manager.on_window(cal_window(pressed_s + 2.5 * k, seed=k), generation)
+    return manager.session_json()
+
+
+def part_of(session, name):
+    return next(p for p in session["tests"] if p["name"] == name)
 
 
 def record_all(manager):
@@ -824,12 +836,10 @@ def test_finish_says_what_is_missing(recording):
     assert not problem["ok"] and problem["problem"].startswith("Record or skip: empty room, ")
     assert refused_code(lambda: manager.finish(no_load)) == "finish"
     record_step(manager, "empty room", 25)
-    record_step(manager, "1 person walking", 12, seed=50)
-    manager.skip_step("1 person sitting still")
-    manager.skip_step("2 people sitting still")
-    manager.skip_step("2 people walking")
-    assert manager.session_json()["finish"]["problem"] == "Record at least one step with 2 people."
-    record_step(manager, "2 people walking", 12, seed=80)
+    for name in ("1 person sitting still", "1 person walking", "2 people sitting still", "2 people walking"):
+        manager.skip_step(name)
+    assert manager.session_json()["finish"]["problem"] == "Record at least one step with people."
+    record_step(manager, "1 person walking", 12, seed=50)                   # 2 people may be left out
     assert manager.session_json()["finish"] == {"ok": True, "problem": None}
 
 
@@ -863,29 +873,71 @@ def test_training_saves_to_staging_and_does_not_use_the_model(recording, tmp_pat
     assert manager.cancel() is True                                             # closing a finished session
 
 
-def test_test_steps_are_recorded_apart_from_the_training_clips(recording):
-    manager, _ = recording
+def test_scripted_test_runs_the_situations_back_to_back(recording):
+    manager, messages = recording
     session = trained(manager)
-    tests = session["tests"]
-    assert [t["name"] for t in tests] == [s["name"] for s in session["steps"]]
-    assert all(t["seconds"] == 60.0 and t["baseline"] is False and t["min_windows"] == 10 for t in tests)
+    names = [s["name"] for s in session["steps"]]
+    assert session["test"] == {"status": "idle", "elapsed_s": 0.0, "total_s": 310.0, "lead_in_s": 10.0,
+                               "settle_s": 10.0, "error": None}
+    assert [(p["name"], p["at_s"], p["scored_from_s"], p["seconds"]) for p in session["tests"]] == [
+        (name, 10.0 + 60.0 * i, 20.0 + 60.0 * i, 60.0) for i, name in enumerate(names)]
+    assert refused_code(lambda: manager.start_step("empty room", (0, 0.0), True)) == "training"
+    assert refused_code(lambda: manager.start_test((0, 0.0), False)) == "stream"
+    assert refused_code(manager.stop_test) == "idle"
     clips_before = manager.session.recorder.windows_recorded()
 
-    record_step(manager, "empty room", 22, seed=7, test=True)
-    walk = "1 person walking"
-    manager.start_step(walk, (0, 5000.0), True)
-    assert manager.session_json()["decide"]["problem"] == f"Wait for '{walk}' to finish."
+    # Stream time 5000 = Run test; parts start at 5010, 5070, ...; scored from 5020, 5080, ...
+    mid = run_test(manager, until_s=5100.0)                       # into the 2nd part ("1 person sitting still")
+    assert mid["test"]["status"] == "running" and mid["test"]["elapsed_s"] == pytest.approx(104.95)
+    assert [p["status"] for p in mid["tests"]] == ["done", "recording", "pending", "pending", "pending"]
+    assert part_of(mid, "empty room")["windows"] == 19                       # starts 5020 .. 5065
+    assert mid["decide"]["problem"] == "The test is running; wait for it to end or stop it."
     assert refused_code(lambda: manager.use_candidate(lambda m, f: {})) == "busy"
     assert refused_code(manager.keep_current) == "busy"
-    manager.on_window(cal_window(5000.0), 1)                                   # stream restarted: test step fails
-    assert "restarted" in step_of({"steps": manager.session_json()["tests"]}, walk)["error"]
-    manager.skip_step("empty room")                                           # test empty room may be skipped
-    record_step(manager, "empty room", 22, seed=9, test=True)                 # ... and recorded again
+    assert refused_code(lambda: manager.start_test((0, 5100.0), True)) == "busy"
+    assert messages[-1] == {"type": "calibration", "session": mid}
 
-    assert manager.session.recorder.windows_recorded() == clips_before        # training clips untouched
-    [(step, windows)] = manager.session.tester.recorded()
-    assert step.name == "empty room" and step.count == 0 and len(windows) == 22
-    assert all(s["status"] == "done" for s in manager.session_json()["steps"])
+    manager.on_window(cal_window(5102.5), 1)                                 # the stream restarted
+    stopped = manager.session_json()
+    assert stopped["test"]["status"] == "stopped" and "restarted" in stopped["test"]["error"]
+    assert [p["status"] for p in stopped["tests"]] == ["done", "failed", "pending", "pending", "pending"]
+    assert part_of(stopped, "1 person sitting still")["error"].startswith("Not finished: The stream restarted")
+    assert stopped["decide"]["ok"] is True
+    [(step, windows)] = manager.test_material()[2]                           # the done part still counts
+    assert step.name == "empty room" and len(windows) == 19
+
+    done = run_test(manager, pressed_s=9000.0)                               # a rerun starts from nothing
+    assert done["test"]["status"] == "finished" and done["test"]["elapsed_s"] == 310.0
+    assert [(p["status"], p["windows"], p["elapsed_s"]) for p in done["tests"]] == [("done", 19, 60.0)] * 5
+    recorded = manager.test_material()[2]
+    assert [(s.name, s.count) for s, _ in recorded] == [(n, c) for n, c in zip(names, [0, 1, 1, 2, 2])]
+    assert all(w.start_s >= 9000.0 for _, ws in recorded for w in ws)
+    assert manager.session.recorder.windows_recorded() == clips_before      # training clips untouched
+
+    run_test(manager, pressed_s=12000.0, until_s=12050.0)
+    manager.check_stream(False)                                              # the stream was lost
+    lost = manager.session_json()
+    assert lost["test"]["status"] == "stopped" and "lost" in lost["test"]["error"]
+    assert [p["status"] for p in lost["tests"]] == ["failed"] + ["pending"] * 4
+    run_test(manager, pressed_s=13000.0, until_s=13002.5)                    # still in the countdown
+    assert manager.stop_test()["test"]["error"] == "You stopped the test."
+    assert all(p["status"] == "pending" for p in manager.session_json()["tests"])
+
+
+def test_skipped_situations_still_train_and_are_left_out_of_the_test(recording):
+    manager, _ = recording
+    record_step(manager, "empty room", 25)
+    record_step(manager, "1 person walking", 12, seed=50)
+    for name in ("1 person sitting still", "2 people sitting still", "2 people walking"):
+        manager.skip_step(name)
+    manager.finish(load_from)
+    manager.wait_for_training(120)
+    session = manager.session_json()
+    assert session["stage"] == "trained", session["train_error"]
+    assert manager.session.candidate_model.count_classes == [0, 1, 2]     # 2 people from the Room A windows
+    assert [p["name"] for p in session["tests"]] == ["empty room", "1 person walking"]
+    assert session["test"]["total_s"] == 130.0
+    assert run_test(manager)["test"]["status"] == "finished"
 
 
 def test_keep_or_cancel_deletes_the_trained_model(tmp_path):
@@ -1100,13 +1152,16 @@ def test_comparison_endpoint_scores_both_models_on_the_test_windows(tmp_path):
 
     empty = plain.get("/api/calibration/comparison").json()["comparison"]
     assert empty["windows"] == 0 and [m["role"] for m in empty["models"]] == ["current", "new"]
-    record_step(manager, "empty room", 22, seed=7, test=True)
-    manager.start_step("1 person walking", (0, 9000.0), True)               # still recording: left out
-    manager.on_window(cal_window(9000.0), 0)
+    reply = plain.post("/api/calibration/test/start")
+    assert reply.status_code == 409 and reply.json()["detail"]["code"] == "stream"   # engine not running
+    assert plain.post("/api/calibration/test/stop").json()["detail"]["code"] == "idle"
+    run_test(manager, until_s=5100.0)                                       # 2nd part still recording: left out
     result = plain.get("/api/calibration/comparison").json()["comparison"]
-    assert (result["windows"], result["counts_tested"]) == (22, [0])
+    assert (result["windows"], result["counts_tested"]) == (19, [0])
     assert [m["label"] for m in result["models"]] == ["Room A (base)", "Adapted: kitchen"]
     for m in result["models"]:
-        assert m["presence"]["balanced_accuracy"] is None and m["presence"]["false_occupied"]["of"] == 22
-        assert sum(map(sum, m["count"]["confusion"])) == 22
+        assert m["presence"]["balanced_accuracy"] is None and m["presence"]["false_occupied"]["of"] == 19
+        assert sum(map(sum, m["count"]["confusion"])) == 19
+    stopped = plain.post("/api/calibration/test/stop").json()["session"]
+    assert stopped["test"]["status"] == "stopped"
     assert app.state.model.needs_baseline is False                            # comparing changes nothing
