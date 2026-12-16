@@ -261,6 +261,13 @@ class CsiStream:
         """
         return self._last_sample_s
 
+    @property
+    def time_s(self) -> float | None:
+        """Stream time of the latest packet (the clock of Window.start_s / end_s); None before the first one."""
+        if self._last_ts is None:
+            return None
+        return float(np.round(self._sum_ms / 1000, 4))
+
     def push(self, packet: CsiPacket) -> list[Window]:
         """Add one packet; return the windows completed by it (usually none, sometimes one)."""
         if packet.amplitude.shape != (N_SUBCARRIERS,):

@@ -14,7 +14,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-QUEUE_SIZE = 256                 # about 10 minutes of window messages (one every 2.5 s)
+QUEUE_SIZE = 256                 # about 3.5 minutes of messages (1 health per s + 1 window per 2.5 s)
 
 Message = dict[str, Any]
 

@@ -11,7 +11,7 @@ import pytest
 from sklearn.metrics import balanced_accuracy_score, f1_score
 
 from src.realtime.calibration import (BASELINE_S, CAL_FEATURE, CalibrationError, ClipRecorder, ClipStep,
-                                      load_recipe, save_adapted_model, window_level, Baseline)
+                                      HeldOutRecorder, load_recipe, save_adapted_model, window_level, Baseline)
 from src.realtime.features import FEATURE_NAMES, window_features
 from src.realtime.parse import N_SUBCARRIERS, read_recording
 from src.realtime.predict import OccupancyModel
@@ -133,6 +133,44 @@ def test_redo_discards_the_earlier_windows():
         recorder.add(fake_window(2.5 * k))
     recorder.start_step("1 person walking", start_s=100.0)
     assert recorder.windows_recorded() == {"1 person walking": 0}
+
+
+def test_discard_step_forgets_the_step_and_its_baseline():
+    recorder = ClipRecorder(STEPS)
+    recorder.start_step("empty room", start_s=WARMUP_S)
+    for k in range(25):
+        recorder.add(fake_window(WARMUP_S + 2.5 * k, seed=k))
+    recorder.discard_step("empty room")
+    assert recorder.windows_recorded() == {} and recorder.active_step is None
+    assert not recorder.add(fake_window(WARMUP_S))                    # no longer recording
+    with pytest.raises(CalibrationError, match="baseline"):          # the baseline went with it
+        recorder.finish()
+    with pytest.raises(KeyError):
+        recorder.discard_step("dancing")
+
+
+def test_held_out_recorder_keeps_raw_windows_inside_each_step():
+    steps = [ClipStep("empty room", 0, 60.0), ClipStep("1 person walking", 1, 60.0)]
+    recorder = HeldOutRecorder(steps)
+    recorder.start_step("1 person walking", start_s=100.0)
+    assert not recorder.add(fake_window(97.5))                       # began before the step
+    kept = [fake_window(100.0 + 2.5 * k, seed=k) for k in range(23)]
+    assert all(recorder.add(w) for w in kept) and not recorder.step_complete
+    assert not recorder.add(fake_window(157.5)) and recorder.step_complete   # reaches the end: not kept
+    bad = fake_window(200.0)
+    bad.samples[0, 0] = np.nan
+    recorder.start_step("empty room", start_s=200.0)
+    with pytest.raises(ValueError):
+        recorder.add(bad)
+    assert recorder.windows_recorded() == {"1 person walking": 23, "empty room": 0}
+    [(step, windows)] = recorder.recorded()                          # steps without windows are left out
+    assert step.count == 1 and windows == kept
+    recorder.discard_step("1 person walking")
+    assert recorder.recorded() == [] and recorder.active_step is not None   # another step stays active
+    with pytest.raises(CalibrationError):
+        HeldOutRecorder([ClipStep("empty room", 0, 60.0, also_baseline=True)])
+    with pytest.raises(KeyError):
+        recorder.start_step("dancing", 0.0)
 
 
 def test_windows_are_ignored_without_an_active_step():

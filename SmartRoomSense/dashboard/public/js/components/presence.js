@@ -1,11 +1,14 @@
 // Presence card: dial with P(occupied), pulsing rings when occupied, EMPTY / OCCUPIED, time of the last window.
+// When the result is stale (stream not ok, or no window for STALE_WINDOW_S) the rings stop and the time turns amber.
+import { isStale } from "../status.js";
 
+const STALE_WINDOW_S = 6;                     // windows come every 2.5 s: two missed in a row = stale
 const RADIUS = 52;
 const CIRCUMFERENCE = 2 * Math.PI * RADIUS;   // full arc length of the dial (viewBox units)
 
 const TEMPLATE = `
   <section class="card relative col-span-full flex flex-wrap items-center gap-8 overflow-hidden p-8 md:col-span-2"
-           data-state="waiting" aria-live="polite">
+           data-state="waiting">
     <div class="presence-glow pointer-events-none absolute inset-0"></div>
     <div class="relative m-[20px] size-[176px] flex-none">
       <div class="presence-ring absolute inset-0"></div>
@@ -22,7 +25,7 @@ const TEMPLATE = `
     </div>
     <div class="relative flex min-w-[240px] grow flex-col gap-4">
       <span class="kicker">PRESENCE</span>
-      <span data-ref="word" class="presence-word">WAITING</span>
+      <span data-ref="word" class="presence-word" aria-live="polite">WAITING</span>
       <div class="flex flex-wrap gap-6 text-xs text-neutral-400">
         <span><i class="ph ph-clock"></i> Last window <span data-ref="time" class="tabular-nums">–</span></span>
         <span><i class="ph ph-timer"></i> 5 s window · 2.5 s hop</span>
@@ -30,9 +33,16 @@ const TEMPLATE = `
     </div>
   </section>`;
 
-/** Local wall-clock time "HH:MM:SS" of an epoch-milliseconds time stamp. */
+/** Local wall-clock time "HH:MM:SS" (00-23 h) of an epoch-milliseconds time stamp. */
 function clockTime(ms) {
-  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  const t = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(t.getHours())}:${pad(t.getMinutes())}:${pad(t.getSeconds())}`;
+}
+
+/** Set text only when it differs, so the live region speaks on real changes only. */
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
 }
 
 /**
@@ -45,14 +55,18 @@ export function mountPresence(root, store) {
   const ref = (name) => card.querySelector(`[data-ref="${name}"]`);
   let shown = null;                                    // message currently drawn (skip redundant redraws)
 
-  store.subscribe(({ last }) => {
+  store.subscribe((state) => {
+    const { last } = state;
+    const stale = last !== null && isStale(state, STALE_WINDOW_S);
+    card.toggleAttribute("data-stale", stale);
+    ref("time").classList.toggle("text-warn", stale);
     if (last === shown) return;
     shown = last;
     if (!last) {
       card.dataset.state = "waiting";
       ref("arc").style.strokeDasharray = `0 ${CIRCUMFERENCE.toFixed(1)}`;
       ref("p").textContent = "–";
-      ref("word").textContent = "WAITING";
+      setText(ref("word"), "WAITING");
       ref("time").textContent = "–";
       return;
     }
@@ -60,7 +74,7 @@ export function mountPresence(root, store) {
     card.dataset.state = last.occupied ? "occupied" : "empty";
     ref("arc").style.strokeDasharray = `${(p * CIRCUMFERENCE).toFixed(1)} ${CIRCUMFERENCE.toFixed(1)}`;
     ref("p").textContent = p.toFixed(2);
-    ref("word").textContent = last.occupied ? "OCCUPIED" : "EMPTY";
+    setText(ref("word"), last.occupied ? "OCCUPIED" : "EMPTY");
     ref("time").textContent = clockTime(last.ts);
   });
 }

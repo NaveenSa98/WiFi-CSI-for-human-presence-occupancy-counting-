@@ -119,10 +119,8 @@
     background: radial-gradient(420px 260px at 8% 50%, rgb(145 132 217 / 0.22), transparent 70%);
   }
   .presence-ring { border: 2px solid var(--color-neutral-600); border-radius: 9999px; }
-  [data-state="occupied"] .presence-ring {
-    border-color: var(--color-accent);
-    animation: ring-out 1.8s ease-out infinite;
-  }
+  [data-state="occupied"] .presence-ring { border-color: var(--color-accent); }
+  [data-state="occupied"]:not([data-stale]) .presence-ring { animation: ring-out 1.8s ease-out infinite; }
   [data-state="occupied"] .presence-ring-b { animation-delay: 0.9s; }
   .presence-arc { stroke: var(--color-neutral-600); transition: stroke-dasharray 0.6s ease, stroke 0.4s; }
   [data-state="occupied"] .presence-arc { stroke: var(--color-accent); }
@@ -133,7 +131,116 @@
   [data-state="occupied"] .presence-word { color: var(--color-accent-300); }
   [data-state="waiting"] .presence-word { color: var(--color-neutral-600); }
 
+  /* people count card: the card's data-stale marks a held (not live) result */
+  .count-num { display: inline-block; font-size: 64px; font-weight: 500; line-height: 1; color: var(--color-neutral-300); }
+  .count-num[data-occupied] { color: var(--color-accent-300); }
+  .count-num.pop { animation: pop-in 0.5s cubic-bezier(0.2, 1.6, 0.4, 1); }
+  .prob-bar { height: 8px; border-radius: 4px; background: var(--color-neutral-800); overflow: hidden; }
+  .prob-bar > div { height: 100%; border-radius: 4px; background: var(--color-neutral-600); transition: width 0.6s ease; }
+  [data-top] .prob-bar > div { background: var(--color-accent); }
+  [data-stale] .count-num, [data-stale] .prob-bar, [data-stale] [data-stat] { opacity: 0.5; }
+
+  /* room scene: the router -> ESP32 link, and a badge per detected person (see components/count.js) */
+  .scene-person {
+    position: absolute; width: 38px; height: 38px; margin: -19px 0 0 -19px; border-radius: 9999px;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--color-accent-900); box-shadow: inset 0 0 0 1.5px var(--color-accent-500);
+    color: var(--color-accent-300); font-size: 22px;
+    opacity: 0; transform: scale(0.2);
+    transition: left 0.6s cubic-bezier(0.3, 1.3, 0.5, 1), top 0.6s cubic-bezier(0.3, 1.3, 0.5, 1),
+                transform 0.55s cubic-bezier(0.2, 1.6, 0.4, 1), opacity 0.3s;
+  }
+  .scene-person[data-on] { opacity: 1; transform: scale(1); }
+  .scene-person::after {                          /* ripple: the person disturbs the signal */
+    content: ""; position: absolute; inset: 0; border-radius: 9999px;
+    border: 1.5px solid var(--color-accent); opacity: 0;
+  }
+  .scene-person[data-on]:not([data-frozen])::after { animation: ring-out 2.4s ease-out infinite; }
+  .scene-person[data-on]:not([data-frozen]) i { animation: bob 2.4s ease-in-out infinite; }
+  .scene-person + .scene-person::after, .scene-person + .scene-person i { animation-delay: 1.2s !important; }
+
+  /* forms (Nocturne .field / .input) */
+  .field-label { display: block; margin-bottom: 5px; font-size: 12px; color: color-mix(in srgb, var(--color-text) 70%, transparent); }
+  .input {
+    width: 100%; min-height: 36px; padding: 6px 10px; font: inherit; font-size: 14px;
+    color: var(--color-text); caret-color: var(--color-accent); background: var(--color-surface);
+    border: 1px solid var(--color-divider); border-radius: var(--radius-md);
+  }
+  .input:hover { border-color: color-mix(in srgb, var(--color-text) 45%, transparent); }
+  .input:focus-visible { border-color: var(--color-accent); outline-offset: 0; }
+  .input[aria-invalid="true"] { border-color: var(--color-warn); }
+  .warn-box {
+    display: flex; padding: 8.4px 11.2px; border-radius: var(--radius-md);
+    background: var(--color-warn-bg); color: var(--color-warn); font-size: 13px; line-height: 1.45;
+  }
+
+  /* calibration recipe: one row per step, a circle with the step's icon. The row's data-status is the
+     step status; data-selected marks the step shown in the main panel. */
+  .cal-step {
+    display: flex; align-items: center; gap: 11.2px; padding: 8.4px; border-radius: var(--radius-md);
+    color: var(--color-text); cursor: pointer; transition: background 0.2s;
+  }
+  .cal-step:disabled { cursor: default; }
+  .cal-step:not(:disabled):hover { background: color-mix(in srgb, var(--color-text) 6%, transparent); }
+  .cal-step[data-selected] { background: var(--color-accent-900); }
+  .cal-step-dot {
+    flex: none; display: flex; align-items: center; justify-content: center; width: 28px; height: 28px;
+    border-radius: 9999px; font-size: 14px; color: var(--color-neutral-400);
+    box-shadow: inset 0 0 0 1px var(--color-neutral-700); transition: background 0.3s, color 0.3s;
+  }
+  .cal-step[data-selected] .cal-step-dot { color: var(--color-accent-300); box-shadow: inset 0 0 0 1px var(--color-accent-500); }
+  .cal-step[data-status="done"] .cal-step-dot { background: var(--color-accent); color: var(--color-bg); box-shadow: none; }
+  .cal-step[data-status="failed"] .cal-step-dot { color: var(--color-warn); }
+  .cal-step[data-status="skipped"] { opacity: 0.6; }
+  .cal-step[data-status="recording"] .cal-step-dot { animation: pulse-dot 2s infinite; }
+
+  /* calibration step: the box that shows ready / countdown / recording / done / failed / skipped */
+  .cal-stage {
+    display: flex; align-items: center; justify-content: center; min-height: 200px; padding: 22.4px;
+    border-radius: var(--radius-md); background: color-mix(in srgb, var(--color-bg) 55%, transparent);
+  }
+  .cal-tick.pop { animation: pop-in 0.5s cubic-bezier(0.2, 1.6, 0.4, 1); }
+
+  /* training: an indeterminate bar (training reports no progress, so none is shown) */
+  .cal-busy-bar { position: relative; height: 6px; border-radius: 3px; background: var(--color-neutral-800); overflow: hidden; }
+  .cal-busy-bar > div {
+    position: absolute; top: 0; bottom: 0; width: 35%; border-radius: 3px; background: var(--color-accent);
+    animation: busy-slide 1.4s ease-in-out infinite;
+  }
+
+  /* comparison of the current and the new model on the test windows */
+  .cmp-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .cmp-table th {
+    padding: 4px 12px 6px 0; text-align: left; font-size: 11px; font-weight: 400; color: var(--color-neutral-500);
+  }
+  .cmp-table td { padding: 6px 12px 6px 0; border-top: 1px solid var(--color-divider); vertical-align: top; }
+  .cmp-table td.cmp-better { color: var(--color-accent-300); }
+  .cmp-table .cmp-sub { display: block; font-size: 11px; color: var(--color-neutral-500); }
+  .cmp-confusion { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .cmp-confusion th { padding: 2px 6px; font-size: 11px; font-weight: 400; color: var(--color-neutral-500); }
+  .cmp-confusion td {
+    min-width: 34px; padding: 4px 6px; text-align: center; border-radius: 4px;
+    background: color-mix(in srgb, var(--color-bg) 55%, transparent);
+  }
+  .cmp-confusion td.cmp-diag { color: var(--color-accent-300); }
+
   @media (prefers-reduced-motion: reduce) {
     [data-state="occupied"] .presence-ring { animation: none; }
+    .count-num.pop, .scene-person::after, .scene-person i { animation: none !important; }
+    .cal-tick.pop, .cal-step[data-status="recording"] .cal-step-dot { animation: none; }
+    .cal-busy-bar > div { animation: none; left: 0; width: 100%; opacity: 0.6; }
   }
+}
+
+@keyframes pop-in {
+  0% { transform: scale(0.2); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes busy-slide {
+  0% { left: -35%; }
+  100% { left: 100%; }
+}
+@keyframes bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-3px); }
 }

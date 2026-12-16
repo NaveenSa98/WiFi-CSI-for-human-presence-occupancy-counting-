@@ -1,13 +1,5 @@
 // Header: brand, Live / Calibrate tabs, model-in-use tag and the connection pill.
-
-/** Connection pill per link state: text and colour (stream-loss detection is added with the stream-health feature). */
-const LINK = {
-  connecting: { text: "Connecting…", color: "var(--color-neutral-500)", pulse: false },
-  offline: { text: "Server offline", color: "var(--color-warn)", pulse: false },
-  nosource: { text: "No source", color: "var(--color-neutral-400)", pulse: false },
-  waiting: { text: "Waiting for stream", color: "var(--color-neutral-400)", pulse: false },
-  connected: { text: "Connected", color: "var(--color-ok)", pulse: true },
-};
+import { STATUS, streamStatus } from "../status.js";
 
 const TEMPLATE = `
   <div class="flex flex-wrap items-center gap-6">
@@ -30,7 +22,7 @@ const TEMPLATE = `
 
 /**
  * Render the header into `root` and keep it in sync with the store.
- * Reads state.view, state.model, state.link; writes state.view when a tab is clicked.
+ * Reads state.view, state.model and the stream status; writes state.view when a tab is clicked.
  */
 export function mountHeader(root, store) {
   root.innerHTML = TEMPLATE;
@@ -39,7 +31,8 @@ export function mountHeader(root, store) {
 
   tabs.forEach((tab) => tab.addEventListener("click", () => store.set({ view: tab.dataset.view })));
 
-  store.subscribe(({ view, model, link }) => {
+  store.subscribe((state) => {
+    const { view, model } = state;
     tabs.forEach((tab) => {
       const active = tab.dataset.view === view;
       tab.classList.toggle("btn-primary", active);
@@ -47,7 +40,7 @@ export function mountHeader(root, store) {
       tab.setAttribute("aria-current", active ? "page" : "false");
     });
     ref("model").textContent = model ? model.label : "–";
-    const look = LINK[link] ?? LINK.connecting;
+    const look = STATUS[streamStatus(state)] ?? STATUS.connecting;
     ref("pill").style.color = look.color;
     ref("dot").style.background = look.color;
     ref("dot").classList.toggle("animate-pulse-dot", look.pulse);

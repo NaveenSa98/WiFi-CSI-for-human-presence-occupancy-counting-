@@ -7,6 +7,7 @@ The engine then finishes the current stream and starts a new one, with a fresh w
 
 from __future__ import annotations
 
+import csv
 import logging
 import queue
 import threading
@@ -16,6 +17,7 @@ from typing import Protocol
 
 import serial
 
+from src.collect.common import FIRMWARE_COLUMNS
 from src.collect.logger import Reader, open_port
 from src.realtime.parse import CsiPacket, packet_from_serial_line, read_recording
 from src.realtime.replay import Pacer
@@ -26,6 +28,7 @@ STREAM_BREAK = None              # yielded between packets that are not one cont
 DEFAULT_BAUD = 921600            # as the firmware and src.collect.logger
 RECONNECT_S = 2.0                # wait between attempts to (re)open the serial port
 POLL_S = 0.2                     # how often a waiting source checks for stop / reader errors
+NOMINAL_PPS = 100.0              # receiver packet rate (median of the 70 recordings: 100.1 packets/s)
 
 
 class PacketSource(Protocol):
@@ -35,9 +38,30 @@ class PacketSource(Protocol):
         """Short text for the page, e.g. "serial COM4"."""
         ...
 
+    @property
+    def expected_pps(self) -> float | None:
+        """Packets per second (wall clock) when all is well; None if there is no fixed rate."""
+        ...
+
     def packets(self, stop: threading.Event) -> Iterator[CsiPacket | None]:
         """Yield packets (and STREAM_BREAK) until the source ends or ``stop`` is set."""
         ...
+
+
+def _check_recording(path: Path) -> None:
+    """Fail at start-up (not later in the engine thread) if a file is not a CSI recording.
+
+    Checks the header columns and that there is at least one row; the rows themselves are
+    checked by ``read_recording`` while replaying.
+    """
+    with path.open(newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader, [])
+        missing = sorted(set(FIRMWARE_COLUMNS) - set(header))
+        if missing:
+            raise ValueError(f"{path.name} is not a CSI recording (missing columns {missing})")
+        if next(reader, None) is None:
+            raise ValueError(f"{path.name} has no packets")
 
 
 class ReplaySource:
@@ -56,6 +80,8 @@ class ReplaySource:
             raise FileNotFoundError(f"replay files not found: {missing}")
         if speed is not None and speed <= 0:
             raise ValueError("speed must be > 0 (or None for as fast as possible)")
+        for path in self.files:
+            _check_recording(path)
         self.speed = speed
         self.loop = loop
 
@@ -66,6 +92,11 @@ class ReplaySource:
             text += f" (+{len(self.files) - 1} files)"
         text += ", max speed" if self.speed is None else f", {self.speed:g}x"
         return text + (", looping" if self.loop else "")
+
+    @property
+    def expected_pps(self) -> float | None:
+        """The receiver rate times the replay speed (None when replaying as fast as possible)."""
+        return None if self.speed is None else NOMINAL_PPS * self.speed
 
     def packets(self, stop: threading.Event) -> Iterator[CsiPacket | None]:
         """Each file is its own stream: a STREAM_BREAK follows every file."""
@@ -100,6 +131,11 @@ class SerialSource:
     def describe(self) -> str:
         """e.g. "serial COM4"."""
         return f"serial {self.port}"
+
+    @property
+    def expected_pps(self) -> float:
+        """The receiver's normal rate."""
+        return NOMINAL_PPS
 
     def packets(self, stop: threading.Event) -> Iterator[CsiPacket | None]:
         """Yield packets while the port works; reconnect after errors until ``stop`` is set."""

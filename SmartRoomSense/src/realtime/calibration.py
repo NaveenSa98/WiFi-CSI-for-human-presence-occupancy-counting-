@@ -252,27 +252,18 @@ class CalibrationClips:
     windows: pd.DataFrame
 
 
-class ClipRecorder:
-    """Record the guided clips of a new place, one step at a time.
+class _StepSpans:
+    """Which windows belong to the step being recorded: those lying fully inside [start_s, start_s + seconds).
 
-    ``start_step`` begins a step at a stream time; a window is kept for the step if it lies fully inside
-    [start_s, start_s + seconds). Starting a step again throws away what it recorded before (a redo).
-    The caller is responsible for the room matching the step (e.g. nobody inside during "empty room").
+    Shared timing of ClipRecorder (training clips) and HeldOutRecorder (test windows). The step is complete
+    once a window reaching its end arrives; that window is not kept.
     """
 
-    def __init__(self, steps: Iterable[ClipStep], min_step_windows: int = MIN_STEP_WINDOWS) -> None:
-        steps = list(steps)
-        _parse_steps([asdict(s) for s in steps])                       # same checks as the recipe
+    def __init__(self, steps: Iterable[ClipStep]) -> None:
         self.steps = {s.name: s for s in steps}
-        if min_step_windows < 1:
-            raise ValueError("min_step_windows must be >= 1")
-        self.min_step_windows = int(min_step_windows)
         self._active: ClipStep | None = None
         self._start_s = 0.0
         self._complete = False
-        self._rows: dict[str, list[dict[str, Any]]] = {}
-        self._levels: dict[str, list[np.ndarray]] = {}
-        self._baseline: BaselineRecorder | None = None
 
     @property
     def active_step(self) -> ClipStep | None:
@@ -284,35 +275,88 @@ class ClipRecorder:
         """True once a window reaching the end of the active step has arrived (the step is fully recorded)."""
         return self._complete
 
+    def _step(self, name: str) -> ClipStep:
+        """The step called ``name``; KeyError if there is none."""
+        if name not in self.steps:
+            raise KeyError(f"unknown step {name!r}; steps are {list(self.steps)}")
+        return self.steps[name]
+
+    def _begin(self, name: str, start_s: float) -> ClipStep:
+        """Make ``name`` the active step from stream time ``start_s``."""
+        step = self._step(name)
+        self._active, self._start_s, self._complete = step, float(start_s), False
+        return step
+
+    def stop_step(self) -> None:
+        """Stop recording; windows that arrive now are ignored until the next ``start_step``."""
+        self._active = None
+
+    def _forget_active(self, name: str) -> None:
+        """Stop step ``name`` if it is the active one (part of discarding it)."""
+        self._step(name)
+        if self._active is not None and self._active.name == name:
+            self._active, self._complete = None, False
+
+    def _take(self, window: Window) -> ClipStep | None:
+        """The active step if ``window`` lies fully inside it, else None (and notes a reached end)."""
+        step = self._active
+        if step is None:
+            return None
+        end_s = self._start_s + step.seconds
+        if window.end_s >= end_s:
+            self._complete = True
+        if window.start_s < self._start_s or window.end_s >= end_s:
+            return None
+        return step
+
+
+class ClipRecorder(_StepSpans):
+    """Record the guided clips of a new place, one step at a time.
+
+    ``start_step`` begins a step at a stream time; a window is kept for the step if it lies fully inside
+    [start_s, start_s + seconds). Starting a step again throws away what it recorded before (a redo).
+    The caller is responsible for the room matching the step (e.g. nobody inside during "empty room").
+    """
+
+    def __init__(self, steps: Iterable[ClipStep], min_step_windows: int = MIN_STEP_WINDOWS) -> None:
+        steps = list(steps)
+        _parse_steps([asdict(s) for s in steps])                       # same checks as the recipe
+        super().__init__(steps)
+        if min_step_windows < 1:
+            raise ValueError("min_step_windows must be >= 1")
+        self.min_step_windows = int(min_step_windows)
+        self._rows: dict[str, list[dict[str, Any]]] = {}
+        self._levels: dict[str, list[np.ndarray]] = {}
+        self._baseline: BaselineRecorder | None = None
+
     def windows_recorded(self) -> dict[str, int]:
         """Number of windows kept so far, per step name."""
         return {name: len(rows) for name, rows in self._rows.items()}
 
     def start_step(self, name: str, start_s: float) -> None:
         """Begin (or redo) step ``name`` at stream time ``start_s``."""
-        if name not in self.steps:
-            raise KeyError(f"unknown step {name!r}; steps are {list(self.steps)}")
-        step = self.steps[name]
-        self._active, self._start_s, self._complete = step, float(start_s), False
+        step = self._begin(name, start_s)
         self._rows.pop(name, None)                       # a redo moves the step to the end of the order
         self._levels.pop(name, None)
         self._rows[name], self._levels[name] = [], []
         if step.also_baseline:
             self._baseline = BaselineRecorder(start_s, step.seconds)
 
-    def stop_step(self) -> None:
-        """Stop recording; windows that arrive now are ignored until the next ``start_step``."""
-        self._active = None
+    def discard_step(self, name: str) -> None:
+        """Forget everything step ``name`` recorded (a skipped or failed step), as if never started.
+
+        Stops the step if it is the active one; discarding the baseline step also drops the baseline.
+        """
+        self._forget_active(name)
+        self._rows.pop(name, None)
+        self._levels.pop(name, None)
+        if self.steps[name].also_baseline:
+            self._baseline = None
 
     def add(self, window: Window) -> bool:
         """Offer one window; return True if it lies inside the active step and was kept."""
-        step = self._active
+        step = self._take(window)
         if step is None:
-            return False
-        end_s = self._start_s + step.seconds
-        if window.end_s >= end_s:
-            self._complete = True
-        if window.start_s < self._start_s or window.end_s >= end_s:
             return False
 
         features = window_features(window.samples)          # both computed before storing, so a bad window
@@ -346,6 +390,59 @@ class ClipRecorder:
         windows[CAL_FEATURE] = [baseline.decorr_of_level(level)
                                 for levels in self._levels.values() for level in levels]
         return CalibrationClips(baseline=baseline, windows=windows)
+
+
+class HeldOutRecorder(_StepSpans):
+    """Record labelled test windows of a place, kept apart from the training clips and the baseline.
+
+    Same timing as ClipRecorder, but the raw windows are kept (no features): every model to compare
+    computes its own features from them, including f_calc_decorr against its own baseline.
+    No step is a baseline. A redo throws away what the step recorded before.
+    """
+
+    def __init__(self, steps: Iterable[ClipStep]) -> None:
+        steps = list(steps)
+        names = [s.name for s in steps]
+        if len(set(names)) != len(names):
+            raise CalibrationError(f"step names must be unique: {names}")
+        for s in steps:
+            if s.count not in COUNT_CLASSES or s.seconds <= 0 or s.also_baseline:
+                raise CalibrationError(f"test step {s.name!r}: count must be one of {COUNT_CLASSES}, "
+                                       "seconds > 0, and it cannot be a baseline")
+        super().__init__(steps)
+        self._windows: dict[str, list[Window]] = {}
+
+    def windows_recorded(self) -> dict[str, int]:
+        """Number of windows kept so far, per step name."""
+        return {name: len(windows) for name, windows in self._windows.items()}
+
+    def start_step(self, name: str, start_s: float) -> None:
+        """Begin (or redo) step ``name`` at stream time ``start_s``."""
+        self._begin(name, start_s)
+        self._windows.pop(name, None)                    # a redo moves the step to the end of the order
+        self._windows[name] = []
+
+    def discard_step(self, name: str) -> None:
+        """Forget everything step ``name`` recorded, as if never started (stops it if active)."""
+        self._forget_active(name)
+        self._windows.pop(name, None)
+
+    def add(self, window: Window) -> bool:
+        """Offer one window; return True if it lies inside the active step and was kept.
+
+        Raises ValueError (and keeps nothing) for a window of the wrong shape or with NaN/inf values.
+        """
+        step = self._take(window)
+        if step is None:
+            return False
+        if window.samples.shape != (WINDOW_SAMPLES, N_SUBCARRIERS) or not np.isfinite(window.samples).all():
+            raise ValueError("test window must be (100, 52) finite values")
+        self._windows[step.name].append(window)
+        return True
+
+    def recorded(self) -> list[tuple[ClipStep, list[Window]]]:
+        """Each step that kept windows with its windows, in recording order (copies of the lists)."""
+        return [(self.steps[name], list(windows)) for name, windows in self._windows.items() if windows]
 
 
 # ---------------------------------------------------------------------------------------------
