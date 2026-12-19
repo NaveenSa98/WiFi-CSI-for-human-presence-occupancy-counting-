@@ -1,0 +1,14 @@
+{
+  "created": "2026-12-20",
+  "source": "src/realtime/decision_replay.py on reports/tables/replay_lodo.csv (Room A, 4 days)",
+  "rule": "median on-delay (walking in) <= 30 s, then fewest false-OFF/h, lowest wasted-ON share, shortest on-delay",
+  "config": {
+    "smooth_windows": 8,
+    "on_threshold": 0.6,
+    "off_threshold": 0.4,
+    "on_windows": 3,
+    "off_hold_s": 120.0,
+    "fault_after_s": 15.0,
+    "count_windows": 12
+  }
+}
