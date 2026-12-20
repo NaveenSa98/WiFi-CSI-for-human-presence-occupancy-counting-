@@ -1,0 +1,32 @@
+# Radio and CSI settings are the same as the recorder (firmware/csi_recv_router), so the board
+# sees the same signal the models were trained on.
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+# 1.5 MB app partition: the 1 MB default leaves too little room once the models and MQTT are added.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+#
+# Wi-Fi / CSI
+#
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=128
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32
+
+#
+# Console on UART0 at 921600 (same as the recorder; needed for the optional serial CSI output)
+#
+CONFIG_ESP_CONSOLE_UART_CUSTOM=y
+CONFIG_ESP_CONSOLE_UART_CUSTOM_NUM_0=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600
+
+#
+# System
+#
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_FREERTOS_HZ=1000
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+# app_main runs the model self-test (window features need ~3 KB of stack on top of logging)
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

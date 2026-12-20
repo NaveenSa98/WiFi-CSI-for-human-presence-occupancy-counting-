@@ -1,0 +1,9 @@
+# Contains the Wi-Fi password
+main/wifi_creds.h
+
+sdkconfig
+sdkconfig.old
+managed_components/
+
+# Serial monitor logs saved with Tee-Object during board tests
+*_log.txt

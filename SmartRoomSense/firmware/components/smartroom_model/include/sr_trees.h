@@ -13,17 +13,13 @@
 
 #include <stdint.h>
 
+#include "sr_status.h"   /* SR_OK, SR_ERR_ARG, SR_ERR_INPUT (NaN feature), SR_ERR_MODEL (sr_forest_check) */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define SR_LEAF (-1)
-
-/* Return codes. */
-#define SR_OK          0
-#define SR_ERR_ARG    -1   /* NULL pointer or the wrong model kind for this function */
-#define SR_ERR_INPUT  -2   /* a feature value is NaN or infinite */
-#define SR_ERR_MODEL  -3   /* the model arrays are inconsistent (sr_forest_check) */
 
 typedef enum {
     SR_LGBM_BINARY = 0,    /* p = sigmoid(sigmoid_scale * sum of one leaf per tree) */

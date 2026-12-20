@@ -1,0 +1,5 @@
+## IDF Component Manager Manifest File
+dependencies:
+  idf: ">=5.5"
+  # Pinned to the version the recorder used, so the gain handling is identical.
+  esp_csi_gain_ctrl: "==0.1.5"
