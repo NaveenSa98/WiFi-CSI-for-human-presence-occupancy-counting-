@@ -2,8 +2,9 @@
 # sees the same signal the models were trained on.
 CONFIG_IDF_TARGET="esp32s3"
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
-# 1.5 MB app partition: the 1 MB default leaves too little room once the models and MQTT are added.
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# 4 MB app partition (partitions.csv): a model calibrated for a place does not fit in the stock 1.5 MB.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
 #
 # Wi-Fi / CSI

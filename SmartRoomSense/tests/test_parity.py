@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 
 from src.deploy import export_dsp, parity
+from src.deploy.export_model import exported_model_id, load_bundle
 from src.realtime.decision import DecisionConfig, PresenceDecider
 from src.realtime.features import FEATURE_NAMES, window_features
 from src.realtime.parse import CsiPacket, amplitude_from_values
@@ -208,9 +209,16 @@ def test_c_decision_rejects_bad_input(exe, tmp_path):
 REAL = parity.RAW_DIR / "roomA_d2_s1" / "roomA_d2_s1_S1.csv"
 
 
+def room_a_deployed() -> bool:
+    """True if the firmware holds the Room A models (not another folder put there by deploy_place)."""
+    return exported_model_id() == load_bundle(parity.MODEL_DIR).model_id
+
+
 @needs_gcc
 @pytest.mark.skipif(not REAL.is_file(), reason="recording not present")
 def test_real_recording_end_to_end():
+    if not room_a_deployed():
+        pytest.skip("the firmware holds another model (deploy_place)")
     table, summary, passed = parity.run([f"{REAL.parent.name}/{REAL.name}"], out=None, progress=False)
     assert passed, summary
     assert bool(table.loc[0, "samples_identical"]) and summary["amplitude_mismatches"] == 0

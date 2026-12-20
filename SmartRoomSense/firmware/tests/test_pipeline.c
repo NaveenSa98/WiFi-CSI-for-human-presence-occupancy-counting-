@@ -15,6 +15,8 @@
  *   test_pipeline decide IN OUT
  *       IN lines: "config,smooth,on,off,on_windows,hold_s,fault_s,count_windows,start_on,start_s",
  *       "u,time_s,p,count" (update) or "c,time_s" (fault check). OUT: one line per input line.
+ *   test_pipeline decorr BASELINE SAMPLES OUT
+ *       f_calc_decorr (sr_calib) of float32 windows against a 52-value baseline profile (see mode_decorr).
  * Exit code: 0 = done without processing errors, 1 = processing errors, 2 = bad usage or input.
  */
 #include <errno.h>
@@ -23,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sr_calib.h"
 #include "sr_decision.h"
 #include "sr_features.h"
 #include "sr_model_data.h"
@@ -103,10 +106,10 @@ typedef struct {
 static void on_window(const sr_window_t *w, void *ctx_ptr)
 {
     run_ctx_t *ctx = (run_ctx_t *)ctx_ptr;
-    double f[SR_N_FEATURES];
+    double f[SR_N_MODEL_FEATURES];
     sr_prediction_t pred;
     sr_decision_t dec;
-    int rc = sr_window_features(w->samples, &ctx->ws, f);
+    int rc = sr_model_features(&ctx->predictor, w->samples, &ctx->ws, f);
     if (rc == SR_OK) {
         rc = sr_predict(&ctx->predictor, f, ctx->follows, &pred);
     }
@@ -120,13 +123,13 @@ static void on_window(const sr_window_t *w, void *ctx_ptr)
     fprintf(ctx->out, "%d,%.17g,%.17g", (int)w->segment, w->start_s, w->end_s);
     if (rc != SR_OK) {
         ctx->errors += 1;
-        for (int i = 0; i < SR_N_FEATURES + 6; ++i) {
+        for (int i = 0; i < SR_N_MODEL_FEATURES + 6; ++i) {
             fputs(",nan", ctx->out);
         }
         fprintf(ctx->out, ",%d\n", rc);
         return;
     }
-    for (int i = 0; i < SR_N_FEATURES; ++i) {
+    for (int i = 0; i < SR_N_MODEL_FEATURES; ++i) {      /* f_calc_decorr is nan without a baseline */
         fprintf(ctx->out, ",%.17g", f[i]);
     }
     fprintf(ctx->out, ",%.17g,%d,%d,%d,%.17g,%d,0\n", pred.p_occupied, (int)pred.count, (int)dec.state,
@@ -174,6 +177,7 @@ static int mode_run(int argc, char **argv)
     for (int i = 0; i < SR_N_FEATURES; ++i) {
         fprintf(g_ctx.out, ",%s", sr_feature_names[i]);
     }
+    fputs("," SR_CAL_FEATURE_NAME, g_ctx.out);
     fputs(",p_occupied,count,state,device_on,p_smooth,vote_count,error\n", g_ctx.out);
 
     static char line[MAX_LINE];
@@ -241,6 +245,63 @@ static int mode_run(int argc, char **argv)
     return g_ctx.errors ? 1 : 0;
 }
 
+/* ---------------------------------------------------------------- decorr */
+
+/* BASELINE: SR_N_SUB numbers, one per line. SAMPLES: float32 windows (SR_WINDOW_SAMPLES x SR_N_SUB each).
+ * OUT: "baseline,rc", then per window "rc,f_calc_decorr,level0,...,level51" (only "rc" on an error). */
+static int mode_decorr(const char *baseline_path, const char *samples_path, const char *out_path)
+{
+    FILE *fb = fopen(baseline_path, "r");
+    FILE *fs = fopen(samples_path, "rb");
+    FILE *out = fopen(out_path, "w");
+    if (fb == NULL || fs == NULL || out == NULL) {
+        fprintf(stderr, "cannot open input or output files\n");
+        return 2;
+    }
+    double profile[SR_N_SUB];
+    static char line[MAX_LINE];
+    int status = 0;
+    for (int s = 0; s < SR_N_SUB && status == 0; ++s) {
+        if (fgets(line, sizeof line, fb) == NULL) {
+            status = 2;
+            break;
+        }
+        line[strcspn(line, "\r\n")] = '\0';
+        if (parse_double(line, &profile[s]) != 0) {
+            status = 2;
+        }
+    }
+    if (status != 0) {
+        fprintf(stderr, "baseline file needs %d numbers\n", SR_N_SUB);
+    } else {
+        static sr_baseline_t base;
+        static float window[SR_WINDOW_SAMPLES * SR_N_SUB];
+        float col[SR_WINDOW_SAMPLES];
+        int rc = sr_baseline_init(&base, profile);
+        fprintf(out, "baseline,%d\n", rc);
+        while (rc == SR_OK && fread(window, sizeof window, 1, fs) == 1) {
+            double level[SR_N_SUB], value = 0.0;
+            int wrc = sr_window_level(window, col, level);
+            if (wrc == SR_OK) {
+                wrc = sr_decorr(&base, level, &value);
+            }
+            if (wrc != SR_OK) {
+                fprintf(out, "%d\n", wrc);
+                continue;
+            }
+            fprintf(out, "0,%.17g", value);
+            for (int s = 0; s < SR_N_SUB; ++s) {
+                fprintf(out, ",%.17g", level[s]);
+            }
+            fputc('\n', out);
+        }
+    }
+    fclose(fb);
+    fclose(fs);
+    fclose(out);
+    return status;
+}
+
 /* ---------------------------------------------------------------- decide */
 
 static void print_decision(FILE *out, char kind, int rc, const sr_decision_t *d)
@@ -305,7 +366,10 @@ int main(int argc, char **argv)
     if (argc == 4 && strcmp(argv[1], "decide") == 0) {
         return mode_decide(argv[2], argv[3]);
     }
+    if (argc == 5 && strcmp(argv[1], "decorr") == 0) {
+        return mode_decorr(argv[2], argv[3], argv[4]);
+    }
     fprintf(stderr, "usage: %s amp-table OUT | run PACKETS OUT [--amps] [--samples FILE] [--follows 0|1]"
-                    " | decide IN OUT\n", argv[0]);
+                    " | decide IN OUT | decorr BASELINE SAMPLES OUT\n", argv[0]);
     return 2;
 }

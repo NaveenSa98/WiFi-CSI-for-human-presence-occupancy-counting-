@@ -11,7 +11,8 @@
 
 /* Allowed differences from Python. Float32 features and window times are expected to be exact;
  * the double-precision features differ by ~1e-15 and corr_mean by ~2e-8 on the PC (numpy uses
- * float32 matrix maths there), and the exported trees differ from the original models by < 1e-8,
+ * float32 matrix maths there), f_calc_decorr (place models) by ~1e-15 (BLAS summation order),
+ * and the exported trees differ from the original models by < 1e-8,
  * so these limits leave a wide margin
  * while still catching any real arithmetic difference. */
 #define NODE_SELFTEST_FEATURE_TOL 1e-6     /* |c - py| <= tol * (1 + |py|) */

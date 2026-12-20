@@ -23,18 +23,23 @@ function renderDetails(dl, details) {
   dl.replaceChildren(...rows);
 }
 
-/** Render the model card into `root` (appended) and keep it in sync with state.model. */
+/** Where the models run, per live mode (no row without a mode). */
+const RUNS_ON = { board: "ESP32-S3 board", pc: "This PC" };
+
+/** Render the model card into `root` (appended) and keep it in sync with state.model and state.mode. */
 export function mountModel(root, store) {
   root.insertAdjacentHTML("beforeend", TEMPLATE);
   const card = root.lastElementChild;
   const ref = (name) => card.querySelector(`[data-ref="${name}"]`);
-  let shown;                                           // model object currently drawn
+  let shown = null;                                    // {model, mode} currently drawn
 
-  store.subscribe(({ model }) => {
-    if (model === shown) return;
-    shown = model;
+  store.subscribe(({ model, mode }) => {
+    if (shown && shown.model === model && shown.mode === mode) return;
+    shown = { model, mode };
     ref("label").textContent = model ? model.label : "–";
     ref("sub").textContent = model ? model.sub : "";
-    renderDetails(ref("details"), model ? model.details : []);
+    const details = model ? [...model.details] : [];
+    if (model && RUNS_ON[mode]) details.push(["Runs on", RUNS_ON[mode]]);
+    renderDetails(ref("details"), details);
   });
 }

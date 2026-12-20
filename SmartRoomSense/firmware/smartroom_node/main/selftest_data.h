@@ -12,6 +12,8 @@
 /* Model the expected results were made with; must equal SR_MODEL_ID. */
 #define NODE_SELFTEST_MODEL_ID "roomA-0056b626"
 #define NODE_SELFTEST_N_CASES 2
+/* 1: the model uses a baseline and every window's f_calc_decorr is checked too. */
+#define NODE_SELFTEST_HAS_DECORR 0
 
 typedef struct {
     int32_t segment;
@@ -19,6 +21,7 @@ typedef struct {
     double features[SR_N_FEATURES];          /* sr_feature_names order */
     double p_occupied;
     int32_t count;                           /* count following presence */
+    double decorr;                           /* f_calc_decorr (0 when NODE_SELFTEST_HAS_DECORR is 0) */
 } node_selftest_window_t;
 
 typedef struct {

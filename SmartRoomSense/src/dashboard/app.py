@@ -1,10 +1,16 @@
 """Dashboard server: serves ``dashboard/public``, the JSON API and the live WebSocket.
 
+Two live modes: "pc" (a packet source: this PC runs the models, engine.py) and "board" (the
+ESP32-S3 runs them and its MQTT messages arrive through board.py). Calibration needs raw packets,
+so it is refused in board mode.
+
 Endpoints so far:
     GET /api/state  -> {"model": {"label", "sub", "path", "details": [[name, value], ...]},
-                        "source": str | None, "last": window | None,
-                        "health": health message + "pps_history" | None}
-    GET /api/history?seconds=600 -> {"threshold": float, "entries": [{"ts", "count", "p_occupied"}, ...]}
+                        "mode": "pc" | "board" | None, "source": str | None, "last": window | None,
+                        "health": health message + "pps_history" | None,
+                        "device": device message (board.py) | None}
+    GET /api/history?seconds=600 -> {"threshold": float, "entries": [{"ts", "count", "p_occupied"}, ...],
+                                     "device": [{"ts", "state", "device_on"}, ...] (board mode; else [])}
     GET  /api/calibration        -> {"recipe": {"error", "steps": [{"name", "count", "seconds", "baseline"}],
                                                 "record_s"}, "session": session | None}
     POST /api/calibration/start  {"place", "room_empty", "overwrite"} -> {"session": session}
@@ -29,7 +35,9 @@ Endpoints so far:
          part = {"name", "count", "status", "windows", "expected", "min_windows", "elapsed_s", "seconds",
                  "at_s", "scored_from_s", "error"}  (calibration.Session.to_json)
          refusals: 404/409/422/500/503 with detail {"code", "message"} (calibration.Refused)
-    WS  /ws         -> one JSON message per window (engine.py), one health message per second (health.py)
+    WS  /ws         -> one JSON message per window (engine.py, or board.py in board mode), one health
+                       message per second (health.py / board.BoardHealthTracker), in board mode a
+                       "device" message after every board message (board.py),
                        and {"type": "calibration", "session": session | None} after every calibration change,
                        and {"type": "model", "model": {...as in /api/state}, "threshold"} when a calibrated
                        model is put in use
@@ -39,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
 from collections.abc import AsyncGenerator
 from dataclasses import asdict, dataclass, field
@@ -50,6 +59,8 @@ from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from src.dashboard.board import DEFAULT_PORT, DEFAULT_PREFIX, BoardBridge, BoardHealthTracker
+from src.dashboard.board_log import BoardLog
 from src.dashboard.calibration import CalibrationManager, Refused
 from src.dashboard.compare import Contender, compare_models
 from src.dashboard.engine import Engine
@@ -59,11 +70,14 @@ from src.dashboard.hub import Broadcaster
 from src.dashboard.sources import PacketSource
 from src.realtime.predict import OccupancyModel
 
+log = logging.getLogger(__name__)
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PUBLIC_DIR = PROJECT_ROOT / "dashboard" / "public"
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "models" / "roomA"
 RECIPE_DIR = PROJECT_ROOT / "models" / "calibration"
 PLACES_DIR = PROJECT_ROOT / "models" / "places"
+BOARD_LOG_DIR = PROJECT_ROOT / "logs" / "board"
 
 # HTTP status for each Refused code: bad input 422, unknown step 404, clashes with the current
 # state 409, a server-side failure 500, missing server-side parts 503.
@@ -101,6 +115,33 @@ class ModelInfo:
     sub: str
     path: str
     details: list[tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class BoardSettings:
+    """Board mode (--mqtt): where the board's messages come from.
+
+    log_dir:     folder of the session log (board_log.py); None writes no log.
+    check_model: compare the board's model id with the id export_model gives the model folder.
+    """
+
+    host: str
+    port: int = DEFAULT_PORT
+    topic_prefix: str = DEFAULT_PREFIX
+    log_dir: Path | None = BOARD_LOG_DIR
+    check_model: bool = True
+
+
+def board_model_id(model_dir: Path) -> str | None:
+    """The id the board reports when it runs ``model_dir`` (export_model's id), or None if the folder
+    cannot be exported (e.g. an adapted model that uses calibration features); then no check is made."""
+    from src.deploy.export_model import ExportError, load_bundle    # heavy: only needed in board mode
+
+    try:
+        return load_bundle(model_dir).model_id
+    except ExportError as exc:
+        log.warning("board model check skipped: %s", exc)
+        return None
 
 
 class RevalidatedStaticFiles(StaticFiles):
@@ -153,15 +194,20 @@ def describe_model(model_dir: Path, config: dict[str, Any]) -> ModelInfo:
 
 def create_app(model_dir: str | Path = DEFAULT_MODEL_DIR, public_dir: Path = PUBLIC_DIR,
                source: PacketSource | None = None, recipe_dir: Path = RECIPE_DIR,
-               places_dir: Path = PLACES_DIR) -> FastAPI:
-    """Build the server for one model folder and (optionally) one packet source.
+               places_dir: Path = PLACES_DIR, board: BoardSettings | None = None) -> FastAPI:
+    """Build the server for one model folder and (optionally) one packet source or one board.
 
-    Without a source the page works but no windows arrive, and calibration cannot start.
+    Without a source or board the page works but no windows arrive, and calibration cannot start.
+    With ``board`` (board mode) the windows come from the board over MQTT; calibration is refused,
+    and every board message is written to a session log (BoardSettings.log_dir).
     Adapted models of calibrated places are saved under ``places_dir``. The model is loaded with
     follows_presence=True, so the people count is 0 exactly when presence says empty.
-    Raises ModelConfigError if the models cannot be loaded, and FileNotFoundError if the page
-    has not been built (run ``npm run build`` in ``dashboard/``).
+    Raises ValueError if both a source and a board are given, ModelConfigError if the models cannot
+    be loaded, FileNotFoundError if the page has not been built (run ``npm run build`` in
+    ``dashboard/``), and OSError if the session log cannot be created.
     """
+    if source is not None and board is not None:
+        raise ValueError("give either a packet source or a board, not both")
     model_dir = Path(model_dir)
     model = OccupancyModel(model_dir, follows_presence=True)   # loads and checks the models before serving
     if not (public_dir / "css" / "app.css").is_file():
@@ -171,13 +217,33 @@ def create_app(model_dir: str | Path = DEFAULT_MODEL_DIR, public_dir: Path = PUB
     calibration = CalibrationManager(recipe_dir, places_dir, publish=hub.publish)
     engine = (Engine(model, source, hub.publish, on_window=calibration.on_window)
               if source is not None else None)
-    tracker = HealthTracker(engine, source.expected_pps) if engine is not None else None
+    tracker: HealthTracker | BoardHealthTracker | None = (
+        HealthTracker(engine, source.expected_pps) if engine is not None and source is not None else None)
+
+    bridge: BoardBridge | None = None
+    board_log: BoardLog | None = None
+    if board is not None:
+        expected = board_model_id(model_dir) if board.check_model else None
+        board_log = BoardLog(board.log_dir) if board.log_dir is not None else None
+        try:
+            bridge = BoardBridge(board.host, board.port, publish=hub.publish, topic_prefix=board.topic_prefix,
+                                 expected_model_id=expected,
+                                 on_record=board_log.record if board_log is not None else None)
+        except ValueError:                               # bad host / port / prefix: do not leave the log open
+            if board_log is not None:
+                board_log.close()
+            raise
+        tracker = BoardHealthTracker(bridge)
+    runner: Engine | BoardBridge | None = engine if engine is not None else bridge
+    mode = "pc" if engine is not None else "board" if bridge is not None else None
+    described = (source.describe() if source is not None
+                 else bridge.describe() if bridge is not None else None)
 
     def stream_ok() -> bool:
-        """True if the latest health tick says packets are arriving."""
+        """True if the latest health tick says the live input is arriving."""
         return tracker is not None and tracker.latest is not None and tracker.latest["state"] == "ok"
 
-    async def report_health(tracker: HealthTracker) -> None:
+    async def report_health(tracker: HealthTracker | BoardHealthTracker) -> None:
         """Publish a health message every TICK_S seconds; a lost stream fails the step being recorded."""
         while True:
             await asyncio.sleep(TICK_S)
@@ -186,11 +252,12 @@ def create_app(model_dir: str | Path = DEFAULT_MODEL_DIR, public_dir: Path = PUB
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
-        """Start the engine and the health reports with the server; stop both before the loop closes."""
+        """Start the engine or board bridge and the health reports with the server; stop them before
+        the loop closes."""
         hub.bind(asyncio.get_running_loop())
         reporter = None
-        if engine is not None and tracker is not None:
-            engine.start()
+        if runner is not None and tracker is not None:
+            runner.start()
             reporter = asyncio.create_task(report_health(tracker))
         try:
             yield
@@ -198,8 +265,10 @@ def create_app(model_dir: str | Path = DEFAULT_MODEL_DIR, public_dir: Path = PUB
             if reporter is not None:
                 reporter.cancel()
                 await asyncio.gather(reporter, return_exceptions=True)
-            if engine is not None:
-                await asyncio.to_thread(engine.stop)     # joining must not block the loop
+            if runner is not None:
+                await asyncio.to_thread(runner.stop)       # joining must not block the loop
+            if board_log is not None:
+                board_log.close()
             hub.unbind()
 
     app = FastAPI(title="CSI Presence dashboard", lifespan=lifespan)
@@ -207,27 +276,35 @@ def create_app(model_dir: str | Path = DEFAULT_MODEL_DIR, public_dir: Path = PUB
     app.state.model_info = describe_model(model_dir, model.config)
     app.state.hub = hub
     app.state.engine = engine
+    app.state.board = bridge
+    app.state.board_log = board_log
     app.state.calibration = calibration
 
     @app.get("/api/state")
     def get_state() -> dict[str, Any]:
-        """Model in use, packet source, and the latest window (so a reloaded page is filled at once)."""
+        """Model in use, live mode and source, the latest window (so a reloaded page is filled at
+        once), health, and in board mode the board's device state."""
         return {
             "model": asdict(app.state.model_info),
-            "source": source.describe() if source is not None else None,
-            "last": engine.last_message if engine is not None else None,
+            "mode": mode,
+            "source": described,
+            "last": runner.last_message if runner is not None else None,
             "health": tracker.snapshot() if tracker is not None else None,
+            "device": bridge.device_snapshot() if bridge is not None else None,
         }
 
     @app.get("/api/history")
     def get_history(seconds: float = Query(HISTORY_S, gt=0, le=HISTORY_S)) -> dict[str, Any]:
-        """Window results of the last ``seconds`` (wall clock), oldest first, plus the presence threshold."""
+        """Window results of the last ``seconds`` (wall clock), oldest first, plus the presence threshold;
+        in board mode also the board's device state per state message (FAULT included)."""
         cutoff_ms = (time.time() - seconds) * 1000
-        entries = engine.history.entries() if engine is not None else []
+        entries = runner.history.entries() if runner is not None else []
         return {
             "threshold": app.state.model.threshold,              # of the model in use (may be calibrated)
             "entries": [{"ts": e.ts_ms, "count": e.count, "p_occupied": e.p_occupied}
                         for e in entries if e.ts_ms >= cutoff_ms],
+            "device": ([e for e in bridge.device_entries() if e["ts"] >= cutoff_ms]
+                       if bridge is not None else []),
         }
 
     def refused_reply(refused: Refused) -> HTTPException:
@@ -244,6 +321,9 @@ def create_app(model_dir: str | Path = DEFAULT_MODEL_DIR, public_dir: Path = PUB
     def start_calibration(body: StartRequest) -> dict[str, Any]:
         """Open a calibration session for a place."""
         try:
+            if bridge is not None:
+                raise Refused("source", "Board mode: calibration records raw CSI, which the board does not "
+                                        "send. Start the dashboard with --serial to calibrate.")
             if source is None:
                 raise Refused("source", "No packet source: start the dashboard with --serial or --replay.")
             session = calibration.start(body.place, room_empty=body.room_empty, overwrite=body.overwrite)

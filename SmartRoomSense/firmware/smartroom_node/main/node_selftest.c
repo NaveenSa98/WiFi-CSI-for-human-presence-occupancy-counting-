@@ -30,6 +30,19 @@ static void fail(node_selftest_result_t *r, const char *fmt, ...)
     ++r->failures;
 }
 
+/* Compare one feature of window k with Python's value (relative tolerance); record the largest difference. */
+static void check_feature(case_ctx_t *ctx, int32_t k, const char *name, double got, double expected)
+{
+    node_selftest_result_t *r = ctx->result;
+    const double d = fabs(got - expected) / (1.0 + fabs(expected));
+    if (d > r->max_feature_diff) {
+        r->max_feature_diff = d;
+    }
+    if (!(d <= NODE_SELFTEST_FEATURE_TOL)) {              /* also catches NaN */
+        fail(r, "%s w%d: %s = %.9g, expected %.9g", ctx->test->name, (int)k, name, got, expected);
+    }
+}
+
 /* Pipeline callback: compare one window's time, features and prediction with Python's. */
 static void on_window(const sr_window_t *w, void *arg)
 {
@@ -47,22 +60,18 @@ static void on_window(const sr_window_t *w, void *arg)
              (int)w->segment, w->end_s, (int)e->segment, e->end_s);
     }
 
-    double f[SR_N_FEATURES];
-    int rc = sr_window_features(w->samples, ctx->ws, f);
+    double f[SR_N_MODEL_FEATURES];
+    int rc = sr_model_features(ctx->pr, w->samples, ctx->ws, f);
     if (rc != SR_OK) {
         fail(r, "%s w%d: features error %d", t->name, (int)k, rc);
         return;
     }
     for (int i = 0; i < SR_N_FEATURES; ++i) {
-        const double d = fabs(f[i] - e->features[i]) / (1.0 + fabs(e->features[i]));
-        if (d > r->max_feature_diff) {
-            r->max_feature_diff = d;
-        }
-        if (!(d <= NODE_SELFTEST_FEATURE_TOL)) {          /* also catches NaN */
-            fail(r, "%s w%d: %s = %.9g, expected %.9g", t->name, (int)k, sr_feature_names[i],
-                 f[i], e->features[i]);
-        }
+        check_feature(ctx, k, sr_feature_names[i], f[i], e->features[i]);
     }
+#if NODE_SELFTEST_HAS_DECORR
+    check_feature(ctx, k, SR_CAL_FEATURE_NAME, f[SR_F_CALC_DECORR], e->decorr);
+#endif
 
     sr_prediction_t pred;
     rc = sr_predict(ctx->pr, f, 1, &pred);
@@ -94,6 +103,10 @@ int node_selftest_run(sr_pipeline_t *pipe, sr_features_ws_t *ws, const sr_predic
     if (strcmp(SR_MODEL_ID, NODE_SELFTEST_MODEL_ID) != 0) {
         fail(result, "self-test data is for model %s, board runs %s: rerun export_selftest",
              NODE_SELFTEST_MODEL_ID, SR_MODEL_ID);
+    }
+    if (NODE_SELFTEST_HAS_DECORR != pr->uses_baseline) {
+        fail(result, "self-test data %s f_calc_decorr, the model %s: rerun export_selftest",
+             NODE_SELFTEST_HAS_DECORR ? "has" : "lacks", pr->uses_baseline ? "uses it" : "does not");
     }
 
     for (int c = 0; c < NODE_SELFTEST_N_CASES; ++c) {

@@ -81,7 +81,7 @@ static void apply_decision(const sr_decision_t *dec, const sr_prediction_t *pred
         ESP_LOGE(TAG, "relay: %s", esp_err_to_name(err));
     }
     const bool values = dec->has_values != 0 && pred != NULL;
-    const node_mqtt_state_t msg = {
+    node_mqtt_state_t msg = {
         .uptime_s = now_s(),
         .state = dec->state,
         .device_on = node_relay_is_on(),
@@ -90,7 +90,12 @@ static void apply_decision(const sr_decision_t *dec, const sr_prediction_t *pred
         .p_smooth = values ? dec->p_smooth : 0.0,
         .count_raw = values ? pred->count : 0,
         .count = values ? dec->count : 0,
-    };
+    };                                  /* count_proba: zeros unless filled below */
+    if (values) {
+        for (int i = 0; i < SR_COUNT_N_CLASSES; ++i) {
+            msg.count_proba[i] = pred->count_proba[i];
+        }
+    }
     node_mqtt_post_state(&msg);         /* copies only; never waits for the network */
 }
 
@@ -100,9 +105,9 @@ static void on_window(const sr_window_t *w, void *arg)
     period_stats_t *stats = (period_stats_t *)arg;
     const int64_t t0 = esp_timer_get_time();
 
-    double features[SR_N_FEATURES];
+    double features[SR_N_MODEL_FEATURES];
     sr_prediction_t pred;
-    int rc = sr_window_features(w->samples, &s_ws, features);
+    int rc = sr_model_features(&s_predictor, w->samples, &s_ws, features);
     if (rc == SR_OK) {
         rc = sr_predict(&s_predictor, features, 1, &pred);       /* count follows presence */
     }

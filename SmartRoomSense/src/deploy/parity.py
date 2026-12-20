@@ -1,24 +1,26 @@
 """Check that the C pipeline (firmware/components/smartroom_dsp + smartroom_model) reproduces Python.
 
-    python -m src.deploy.parity                       # every Room A and Room B recording
+    python -m src.deploy.parity                       # every Room A and Room B recording, models/roomA
     python -m src.deploy.parity --files roomA_d1_s1/E1_quiet.csv
+    python -m src.deploy.parity --model-dir models/places/roomC   # after exporting that folder
 
 For each recording the same raw packets go through
-  Python: CsiStream -> window_features -> OccupancyModel (models/roomA) -> PresenceDecider, and
+  Python: CsiStream -> OccupancyModel.features_of -> OccupancyModel.predict -> PresenceDecider, and
   C:      firmware/tests/test_pipeline (built here with gcc) - the code that will run on the board.
-Compared per window: window times, the raw window samples, the 13 features, p_occupied, the presence
-decision, the count and the device state. The amplitude step is checked separately on all 65,536
-possible (real, imag) pairs. Results go to reports/tables/parity_c_vs_python.csv.
+Compared per window: window times, the raw window samples, the 13 features (and f_calc_decorr for a
+place model), p_occupied, the presence decision, the count and the device state. The amplitude step is
+checked separately on all 65,536 possible (real, imag) pairs. Results go to
+reports/tables/parity_c_vs_python.csv.
 
-The count follows presence on both sides (as on the board and in the dashboard); the decision layer
-uses models/roomA/decision_config.json, which is what export_model writes into the C header.
+The C side uses the model exported to firmware/components/smartroom_model; the run is refused if that
+is not the model folder given here. The count follows presence on both sides (as on the board and in
+the dashboard); the decision settings are the ones export_model writes into the C header.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import json
 import os
 import shutil
 import subprocess
@@ -32,7 +34,8 @@ import numpy as np
 import pandas as pd
 
 from src.collect.common import EXPECTED_LEN
-from src.deploy.export_model import ROOT
+from src.deploy.export_model import ROOT, ExportError, exported_model_id, load_bundle, load_decision
+from src.realtime.calibration import CAL_FEATURE
 from src.realtime.decision import DecisionConfig, DeviceState, PresenceDecider
 from src.realtime.features import FEATURE_NAMES
 from src.realtime.parse import read_recording
@@ -72,12 +75,21 @@ def _env_for(gcc: str) -> dict[str, str]:
     return {**os.environ, "PATH": str(Path(gcc).parent) + os.pathsep + os.environ.get("PATH", "")}
 
 
-def build_harness(gcc: str, build_dir: Path) -> Path:
-    """Compile test_pipeline.c with every C file of both components; return the executable."""
-    sources = [HARNESS, *sorted(DSP_DIR.glob("*.c")), *sorted(MODEL_COMPONENT.glob("*.c"))]
+def build_harness(gcc: str, build_dir: Path, model_data: Path | None = None) -> Path:
+    """Compile test_pipeline.c with every C file of both components; return the executable.
+
+    model_data: a folder written by export_model (include/sr_model_data.h + sr_model_data.c) to use
+    instead of the model in the smartroom_model component (default: the component's own).
+    """
+    model_files = sorted(MODEL_COMPONENT.glob("*.c"))
+    includes = [DSP_DIR / "include", MODEL_COMPONENT / "include"]
+    if model_data is not None:
+        model_files = [f for f in model_files if f.name != "sr_model_data.c"] + [model_data / "sr_model_data.c"]
+        includes.insert(0, model_data / "include")          # its sr_model_data.h is found first
+    sources = [HARNESS, *sorted(DSP_DIR.glob("*.c")), *model_files]
     exe = build_dir / "test_pipeline.exe"
     cmd = [gcc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
-           f"-I{DSP_DIR / 'include'}", f"-I{MODEL_COMPONENT / 'include'}", *map(str, sources), "-lm", "-o", str(exe)]
+           *(f"-I{i}" for i in includes), *map(str, sources), "-lm", "-o", str(exe)]
     result = subprocess.run(cmd, env=_env_for(gcc), capture_output=True, text=True)
     if result.returncode != 0:
         raise ParityError(f"gcc failed:\n{result.stderr}")
@@ -186,32 +198,35 @@ def relative_diff(c: np.ndarray, py: np.ndarray) -> np.ndarray:
 
 
 def compare(py: pd.DataFrame, py_samples: np.ndarray, c: pd.DataFrame, c_samples: np.ndarray,
-            threshold: float) -> dict[str, Any]:
-    """Per-file comparison of the two pipelines (windows are matched by position; times must agree)."""
+            threshold: float, features: Sequence[str] = FEATURE_NAMES) -> dict[str, Any]:
+    """Per-file comparison of the two pipelines (windows are matched by position; times must agree).
+
+    features: the feature columns to compare (FEATURE_NAMES, plus f_calc_decorr for a place model).
+    """
     n = min(len(py), len(c))
     same_windows = len(py) == len(c) and all(
         np.array_equal(py[col].to_numpy()[:n], c[col].to_numpy()[:n]) for col in ("segment", "start_s", "end_s"))
     result: dict[str, Any] = {"windows_py": len(py), "windows_c": len(c), "same_windows": bool(same_windows)}
     if n == 0 or not same_windows:
         return result
-    rel = {f: relative_diff(c[f].to_numpy(float), py[f].to_numpy(float)) for f in FEATURE_NAMES}
-    worst = max(FEATURE_NAMES, key=lambda f: rel[f].max())
+    rel = {f: relative_diff(c[f].to_numpy(float), py[f].to_numpy(float)) for f in features}
+    worst = max(features, key=lambda f: rel[f].max())
     occupied_py = py["p_occupied"].to_numpy() >= threshold
     occupied_c = c["p_occupied"].to_numpy() >= threshold
     result.update({
         "samples_identical": bool(np.array_equal(py_samples, c_samples)),
         "samples_max_abs_diff": float(np.abs(py_samples.astype(np.float64) - c_samples).max()),
         "features_identical": int(sum(np.array_equal(c[f].to_numpy(float), py[f].to_numpy(float))
-                                      for f in FEATURE_NAMES)),
+                                      for f in features)),
         "feature_max_rel_diff": float(rel[worst].max()),
         "worst_feature": worst,
         "p_max_abs_diff": float(np.abs(c["p_occupied"].to_numpy() - py["p_occupied"].to_numpy()).max()),
         "presence_agree": int((occupied_py == occupied_c).sum()),
         "count_agree": int((py["count"].to_numpy() == c["count"].to_numpy()).sum()),
         "state_agree": int((py["device_on"].to_numpy() == c["device_on"].to_numpy()).sum()),
-        **{f"rel_{f}": float(rel[f].max()) for f in FEATURE_NAMES},
+        **{f"rel_{f}": float(rel[f].max()) for f in features},
     })
-    result["_rel"] = np.concatenate([rel[f] for f in FEATURE_NAMES])        # for the overall median
+    result["_rel"] = np.concatenate([rel[f] for f in features])             # for the overall median
     return result
 
 
@@ -251,15 +266,31 @@ def summarise(table: pd.DataFrame, rels: list[np.ndarray], amp_mismatches: int) 
     return summary, passed
 
 
+def check_exported(model_dir: Path) -> str:
+    """The model id of model_dir; ParityError unless it is the model exported to the firmware."""
+    try:
+        wanted, exported = load_bundle(model_dir).model_id, exported_model_id()
+    except ExportError as exc:
+        raise ParityError(str(exc)) from exc
+    if wanted != exported:
+        raise ParityError(f"the firmware holds model {exported}, but {model_dir} is {wanted}: "
+                          f"export it first (python -m src.deploy.export_model --model-dir {model_dir})")
+    return wanted
+
+
 def run(files: Sequence[str] | None = None, out: Path | None = DEFAULT_OUT,
-        progress: bool = True) -> tuple[pd.DataFrame, dict[str, Any], bool]:
+        progress: bool = True, model_dir: Path = MODEL_DIR) -> tuple[pd.DataFrame, dict[str, Any], bool]:
     """Build the harness, compare every recording; returns (per-file table, summary, passed)."""
     gcc = find_gcc()
     if gcc is None:
         raise ParityError("gcc not found (install MSYS2 gcc or put gcc on PATH)")
-    model = OccupancyModel(MODEL_DIR, follows_presence=True)
-    with (MODEL_DIR / "decision_config.json").open(encoding="utf-8") as f:
-        config = DecisionConfig(**json.load(f)["config"])
+    check_exported(model_dir)
+    model = OccupancyModel(model_dir, follows_presence=True)
+    try:
+        config = load_decision(model_dir)
+    except ExportError as exc:
+        raise ParityError(str(exc)) from exc
+    features = list(FEATURE_NAMES) + ([CAL_FEATURE] if model.needs_baseline else [])
     paths = recordings(files)
     rows, rels = [], []
     with tempfile.TemporaryDirectory(prefix="sr_parity_") as tmp:
@@ -271,7 +302,7 @@ def run(files: Sequence[str] | None = None, out: Path | None = DEFAULT_OUT,
             write_packet_file(path, packets)
             py, py_samples = python_windows(path, model, config)
             c, c_samples = c_windows(gcc, exe, packets, work)
-            result = compare(py, py_samples, c, c_samples, model.threshold)
+            result = compare(py, py_samples, c, c_samples, model.threshold, features)
             rel = result.pop("_rel", None)
             if rel is not None:
                 rels.append(rel)
@@ -293,16 +324,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--files", nargs="+", help="recordings relative to data/raw (default: all rooms A and B)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="per-recording table (CSV)")
+    parser.add_argument("--model-dir", type=Path, default=MODEL_DIR,
+                        help="model folder; must be the one exported to the firmware")
     args = parser.parse_args(argv)
     try:
-        table, summary, passed = run(args.files, args.out)
+        table, summary, passed = run(args.files, args.out, model_dir=args.model_dir)
     except ParityError as exc:
         print(f"parity check failed to run: {exc}", file=sys.stderr)
         return 2
     print()
     for key, value in summary.items():
         print(f"  {key:<36} {value:.6g}" if isinstance(value, float) else f"  {key:<36} {value}")
-    feature_cols = [f"rel_{f}" for f in FEATURE_NAMES if f"rel_{f}" in table]
+    feature_cols = [f"rel_{f}" for f in (*FEATURE_NAMES, CAL_FEATURE) if f"rel_{f}" in table]
     if feature_cols:
         print("\n  largest relative difference per feature:")
         for col in feature_cols:

@@ -485,7 +485,7 @@ def test_count_history_statistics():
 
 @needs_build
 def test_history_endpoint_without_a_source(client):
-    assert client.get("/api/history").json() == {"threshold": 0.5, "entries": []}
+    assert client.get("/api/history").json() == {"threshold": 0.5, "entries": [], "device": []}
     for bad in ["0", "-5", "601", "abc"]:                # 0 < seconds <= 600
         assert client.get(f"/api/history?seconds={bad}").status_code == 422, bad
 

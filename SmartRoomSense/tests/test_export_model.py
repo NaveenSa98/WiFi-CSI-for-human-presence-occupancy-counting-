@@ -22,7 +22,9 @@ from sklearn.ensemble import RandomForestClassifier
 from src.deploy import export_model as ex
 from src.deploy.trees import (LEAF, FlatForest, UnsupportedModelError, _add_lgbm_node, _Builder,
                               _sigmoid_scale, flatten_forest, flatten_lgbm, threshold_f32)
+from src.realtime.calibration import CAL_FEATURE
 from src.realtime.features import FEATURE_NAMES
+from src.realtime.parse import N_SUBCARRIERS
 
 PRESENCE_FEATURES = list(FEATURE_NAMES[:5])
 COUNT_FEATURES = list(FEATURE_NAMES[5:9])
@@ -235,6 +237,119 @@ def compile_and_run(gcc: str, out: Path, vectors: Path, build: Path) -> subproce
 def test_c_walker_reproduces_synthetic_models(model_dir, tmp_path):
     out, vectors = tmp_path / "out", tmp_path / "vectors"
     assert ex.main(["--model-dir", str(model_dir), "--out", str(out), "--data", str(tmp_path / "data.csv"),
+                    "--vectors", str(vectors)]) == 0
+    result = compile_and_run(find_gcc(), out, vectors, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ALL PASSED" in result.stdout
+
+
+# ---------------------------------------------------------------- a model adapted to a place
+
+PLACE_PRESENCE = PRESENCE_FEATURES + [CAL_FEATURE]
+PLACE_COUNT = COUNT_FEATURES + [CAL_FEATURE]
+
+
+@pytest.fixture(scope="module")
+def place_models() -> tuple[LGBMClassifier, RandomForestClassifier, pd.DataFrame]:
+    """Small models that also use f_calc_decorr (labels depend on it), and their data."""
+    rng = np.random.default_rng(3)
+    data = synthetic_data(seed=3)
+    data[CAL_FEATURE] = rng.uniform(0.0, 1.0, len(data))
+    data["y_presence"] = (data[CAL_FEATURE] + 0.3 * data[PRESENCE_FEATURES[0]] > 0.5).astype(int)
+    data["y_count"] = np.digitize(data[CAL_FEATURE] + 0.2 * data[COUNT_FEATURES[0]], [0.35, 0.7])
+    lgbm = LGBMClassifier(n_estimators=20, max_depth=3, num_leaves=7, min_child_samples=5, verbose=-1)
+    lgbm.fit(data[PLACE_PRESENCE], data["y_presence"])
+    rf = RandomForestClassifier(n_estimators=15, max_depth=4, random_state=0)
+    rf.fit(data[PLACE_COUNT], data["y_count"])
+    return lgbm, rf, data
+
+
+def write_place(folder: Path, place_models, profile: np.ndarray) -> Path:
+    """A place folder as calibration.save_adapted_model writes it (no decision_config.json)."""
+    lgbm, rf, data = place_models
+    folder.mkdir(parents=True)
+    joblib.dump(lgbm, folder / "presence_lgbm.joblib")
+    joblib.dump(rf, folder / "count_rf.joblib")
+    np.save(folder / "baseline_profile.npy", profile)
+    (folder / "model_config.json").write_text(json.dumps({
+        "presence": {"model_file": "presence_lgbm.joblib", "features": PLACE_PRESENCE, "threshold": 0.5},
+        "count": {"model_file": "count_rf.joblib", "features": PLACE_COUNT, "follows_presence": True},
+        "calibration": {"feature": CAL_FEATURE, "baseline_file": "baseline_profile.npy", "baseline_windows": 40,
+                        "baseline_start_s": 5.0, "baseline_end_s": 105.0},
+    }))
+    data.to_csv(folder.parent / "place_data.csv", index=False)
+    return folder
+
+
+PROFILE = np.linspace(10.0, 30.0, N_SUBCARRIERS) + np.sin(np.arange(N_SUBCARRIERS))
+
+
+@pytest.fixture()
+def place_dir(tmp_path: Path, place_models) -> Path:
+    return write_place(tmp_path / "roomC", place_models, PROFILE)
+
+
+def test_place_bundle_has_baseline_and_room_a_decision(place_dir):
+    bundle = ex.load_bundle(place_dir)
+    assert np.array_equal(bundle.baseline, PROFILE) and bundle.baseline.dtype == np.float64
+    assert bundle.decision_source == ex.DEFAULT_DECISION and bundle.model_id.startswith("roomC-")
+
+
+def test_place_model_id_depends_on_the_baseline(tmp_path, place_models):
+    a = ex.load_bundle(write_place(tmp_path / "a" / "roomC", place_models, PROFILE))
+    b = ex.load_bundle(write_place(tmp_path / "b" / "roomC", place_models, PROFILE * 1.001))
+    assert a.model_id != b.model_id
+
+
+def test_base_model_id_is_unchanged_by_the_baseline_option(model_dir):
+    bundle = ex.load_bundle(model_dir)
+    assert bundle.baseline is None
+    assert bundle.model_id == ex._model_id(bundle.name, bundle.presence, bundle.count, bundle.threshold,
+                                           bundle.decision)
+
+
+@pytest.mark.parametrize("breakage", ["no_calibration_entry", "no_baseline_file", "flat", "short", "nan"])
+def test_place_with_a_bad_baseline_is_refused(place_dir, breakage):
+    config = json.loads((place_dir / "model_config.json").read_text())
+    if breakage == "no_calibration_entry":
+        del config["calibration"]
+    elif breakage == "no_baseline_file":
+        del config["calibration"]["baseline_file"]
+    else:
+        profile = {"flat": np.full(N_SUBCARRIERS, 3.0), "short": PROFILE[:-1],
+                   "nan": np.where(np.arange(N_SUBCARRIERS) == 4, np.nan, PROFILE)}[breakage]
+        np.save(place_dir / "baseline_profile.npy", profile)
+    (place_dir / "model_config.json").write_text(json.dumps(config))
+    with pytest.raises(ex.ExportError):
+        ex.load_bundle(place_dir)
+
+
+def test_place_folder_with_its_own_decision_config_uses_it(place_dir):
+    (place_dir / "decision_config.json").write_text(json.dumps({"config": {
+        "smooth_windows": 2, "on_threshold": 0.7, "off_threshold": 0.3, "on_windows": 2,
+        "off_hold_s": 60.0, "fault_after_s": 15.0, "count_windows": 6}}))
+    bundle = ex.load_bundle(place_dir)
+    assert bundle.decision_source == place_dir / "decision_config.json" and bundle.decision.on_windows == 2
+
+
+def test_place_header_and_source(place_dir, model_dir, tmp_path):
+    out = tmp_path / "out"
+    assert ex.main(["--model-dir", str(place_dir), "--out", str(out),
+                    "--data", str(tmp_path / "place_data.csv")]) == 0
+    header = (out / "include/sr_model_data.h").read_text()
+    source = (out / "sr_model_data.c").read_text()
+    assert "#define SR_MODEL_USES_BASELINE 1" in header and "#define SR_BASELINE_N 52" in header
+    values = source.split("sr_baseline_profile[SR_BASELINE_N] = {")[1].split("}")[0]
+    assert np.array_equal(np.array([float(v) for v in values.replace("\n", "").split(",")]), PROFILE)
+    assert "models/roomA/decision_config.json" in header
+    base = ex.render_header(ex.load_bundle(model_dir))
+    assert "#define SR_MODEL_USES_BASELINE 0" in base and "extern const double sr_baseline_profile" not in base
+
+
+@pytest.mark.skipif(find_gcc() is None, reason="gcc not found")
+def test_c_walker_reproduces_place_models(place_dir, tmp_path):
+    out, vectors = tmp_path / "out", tmp_path / "vectors"
+    assert ex.main(["--model-dir", str(place_dir), "--out", str(out), "--data", str(tmp_path / "place_data.csv"),
                     "--vectors", str(vectors)]) == 0
     result = compile_and_run(find_gcc(), out, vectors, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -25,6 +25,9 @@ extern const sr_forest_t sr_count_model;
 extern const char *const sr_count_feature_names[SR_COUNT_N_FEATURES];
 extern const int32_t sr_count_classes[SR_COUNT_N_CLASSES];
 
+/* Calibration: 1 if the models use f_calc_decorr against sr_baseline_profile (a place model). */
+#define SR_MODEL_USES_BASELINE 0
+
 /* Decision layer (src/realtime/decision.py, models/roomA/decision_config.json). */
 #define SR_DECISION_SMOOTH_WINDOWS 8
 #define SR_DECISION_ON_THRESHOLD 0.6

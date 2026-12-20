@@ -26,6 +26,10 @@
 #include "node_wifi.h"
 #include "sr_model_data.h"
 
+/* The state message writes count_proba as exactly three numbers, for people 0, 1, 2 (the classes
+ * the dashboard expects; sr_count_classes is {0, 1, 2} for this model). */
+_Static_assert(SR_COUNT_N_CLASSES == 3, "state JSON writes three count probabilities");
+
 static const char *TAG = "node_mqtt";
 
 #define TOPIC_STATE   NODE_MQTT_TOPIC_PREFIX "/state"
@@ -118,15 +122,17 @@ static int format_state(char *buf, size_t size, uint32_t seq, const node_mqtt_st
     if (s->has_values) {
         n = snprintf(buf, size,
                      "{\"seq\":%" PRIu32 ",\"presence\":%s,\"p_occupied\":%.4f,\"p_smooth\":%.4f,"
-                     "\"count\":%" PRId32 ",\"count_raw\":%" PRId32 ",\"state\":\"%s\",\"device\":\"%s\","
+                     "\"count\":%" PRId32 ",\"count_raw\":%" PRId32 ",\"count_proba\":[%.4f,%.4f,%.4f],"
+                     "\"state\":\"%s\",\"device\":\"%s\","
                      "\"sensor\":\"%s\",\"model_id\":\"%s\",\"uptime_s\":%.1f}",
                      seq, s->state == SR_STATE_ON ? "true" : "false", s->p_occupied, s->p_smooth,
-                     s->count, s->count_raw, state_name(s->state), s->device_on ? "ON" : "OFF",
+                     s->count, s->count_raw, s->count_proba[0], s->count_proba[1], s->count_proba[2],
+                     state_name(s->state), s->device_on ? "ON" : "OFF",
                      sensor_name(s->state), SR_MODEL_ID, s->uptime_s);
     } else {
         n = snprintf(buf, size,
                      "{\"seq\":%" PRIu32 ",\"presence\":null,\"p_occupied\":null,\"p_smooth\":null,"
-                     "\"count\":null,\"count_raw\":null,\"state\":\"%s\",\"device\":\"%s\","
+                     "\"count\":null,\"count_raw\":null,\"count_proba\":null,\"state\":\"%s\",\"device\":\"%s\","
                      "\"sensor\":\"%s\",\"model_id\":\"%s\",\"uptime_s\":%.1f}",
                      seq, state_name(s->state), s->device_on ? "ON" : "OFF",
                      sensor_name(s->state), SR_MODEL_ID, s->uptime_s);

@@ -9,13 +9,24 @@
 
 #include "sr_trees.h"
 
-/* Index of `name` in sr_feature_names, or -1. */
+#ifndef SR_MODEL_USES_BASELINE
+#error "sr_model_data.h is older than sr_predict.c: rerun python -m src.deploy.export_model"
+#endif
+#if SR_MODEL_USES_BASELINE && SR_BASELINE_N != SR_N_SUB
+#error "the exported baseline profile must have one value per subcarrier"
+#endif
+
+/* Index of `name` in the feature vector (sr_feature_names, then f_calc_decorr if the models were
+ * exported with a baseline), or -1. */
 static int32_t feature_index(const char *name)
 {
     for (int32_t i = 0; i < SR_N_FEATURES; ++i) {
         if (strcmp(sr_feature_names[i], name) == 0) {
             return i;
         }
+    }
+    if (SR_MODEL_USES_BASELINE && strcmp(name, SR_CAL_FEATURE_NAME) == 0) {
+        return SR_F_CALC_DECORR;
     }
     return -1;
 }
@@ -56,10 +67,37 @@ int sr_predictor_init(sr_predictor_t *pr)
     }
     pr->one_col = class_column(1);
     pr->two_col = class_column(2);
+    pr->uses_baseline = SR_MODEL_USES_BASELINE;
+#if SR_MODEL_USES_BASELINE
+    if (sr_baseline_init(&pr->baseline, sr_baseline_profile) != SR_OK) {
+        return SR_ERR_MODEL;
+    }
+#endif
     return SR_OK;
 }
 
-int sr_predict(const sr_predictor_t *pr, const double features[SR_N_FEATURES], int follows_presence,
+int sr_model_features(const sr_predictor_t *pr, const float *samples, sr_features_ws_t *ws,
+                      double features[SR_N_MODEL_FEATURES])
+{
+    if (pr == NULL || samples == NULL || ws == NULL || features == NULL) {
+        return SR_ERR_ARG;
+    }
+    int rc = sr_window_features(samples, ws, features);
+    if (rc != SR_OK) {
+        return rc;
+    }
+    features[SR_F_CALC_DECORR] = NAN;                 /* not used by models without a baseline */
+    if (pr->uses_baseline) {
+        double level[SR_N_SUB];
+        rc = sr_window_level(samples, ws->col, level);  /* ws->col is free again after sr_window_features */
+        if (rc == SR_OK) {
+            rc = sr_decorr(&pr->baseline, level, &features[SR_F_CALC_DECORR]);
+        }
+    }
+    return rc;
+}
+
+int sr_predict(const sr_predictor_t *pr, const double features[SR_N_MODEL_FEATURES], int follows_presence,
                sr_prediction_t *out)
 {
     if (pr == NULL || features == NULL || out == NULL) {

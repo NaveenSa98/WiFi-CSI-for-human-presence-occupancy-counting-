@@ -11,3 +11,4 @@ lightgbm
 mlflow
 fastapi
 httpx
+paho-mqtt>=2.1,<3

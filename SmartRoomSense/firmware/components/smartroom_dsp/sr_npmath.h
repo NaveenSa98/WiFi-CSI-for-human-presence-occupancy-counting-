@@ -35,6 +35,34 @@ static inline float sr_np_sum_f32(const float *a, int n)
     return res;
 }
 
+/* The same pairwise_sum for a contiguous float64 array of n <= 128 values (numpy uses one algorithm
+ * for both types; only the accumulator type differs). */
+static inline double sr_np_sum_f64(const double *a, int n)
+{
+    if (n < 8) {
+        double res = 0.0;
+        for (int i = 0; i < n; ++i) {
+            res += a[i];
+        }
+        return res;
+    }
+    double r[8];
+    for (int k = 0; k < 8; ++k) {
+        r[k] = a[k];
+    }
+    int i = 8;
+    for (; i < n - (n % 8); i += 8) {
+        for (int k = 0; k < 8; ++k) {
+            r[k] += a[i + k];
+        }
+    }
+    double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    for (; i < n; ++i) {
+        res += a[i];
+    }
+    return res;
+}
+
 /* numpy mean of a contiguous float32 array of n <= 128 values. */
 static inline float sr_np_mean_f32(const float *a, int n)
 {

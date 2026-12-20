@@ -1,5 +1,11 @@
-// Header: brand, Live / Calibrate tabs, model-in-use tag and the connection pill.
+// Header: brand, Live / Calibrate tabs, where the models run (board / PC), model-in-use tag and the connection pill.
 import { STATUS, streamStatus } from "../status.js";
+
+/** Mode tag: icon and text per live mode (no tag without a mode). */
+const MODES = {
+  board: { icon: "ph-circuitry", text: "On ESP32-S3 · MQTT" },
+  pc: { icon: "ph-desktop", text: "On this PC" },
+};
 
 const TEMPLATE = `
   <div class="flex flex-wrap items-center gap-6">
@@ -13,6 +19,7 @@ const TEMPLATE = `
     </nav>
     <div class="grow"></div>
     <div class="flex items-center gap-3">
+      <span class="tag tag-neutral" data-ref="modeTag" hidden><i data-ref="modeIcon" class="ph"></i><span data-ref="mode"></span></span>
       <span class="tag tag-neutral"><i class="ph ph-cpu"></i><span data-ref="model">–</span></span>
       <span class="flex items-center gap-2 text-xs" data-ref="pill">
         <span class="size-[8px] rounded-full" data-ref="dot"></span><span data-ref="word"></span>
@@ -40,6 +47,12 @@ export function mountHeader(root, store) {
       tab.setAttribute("aria-current", active ? "page" : "false");
     });
     ref("model").textContent = model ? model.label : "–";
+    const mode = MODES[state.mode];
+    ref("modeTag").hidden = !mode;
+    if (mode) {
+      ref("modeIcon").className = `ph ${mode.icon}`;
+      ref("mode").textContent = mode.text;
+    }
     const look = STATUS[streamStatus(state)] ?? STATUS.connecting;
     ref("pill").style.color = look.color;
     ref("dot").style.background = look.color;

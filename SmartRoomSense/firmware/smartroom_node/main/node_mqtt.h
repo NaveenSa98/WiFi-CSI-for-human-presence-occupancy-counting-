@@ -9,17 +9,19 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "sr_decision.h"
+#include "sr_model_data.h"
 
 /* One decision, as published on <prefix>/state. */
 typedef struct {
     double uptime_s;          /* board clock (s since boot) when the decision was made */
     sr_state_t state;         /* OFF / ON / FAULT */
     bool device_on;           /* relay output after this decision */
-    bool has_values;          /* false in FAULT: the four fields below are then not published */
+    bool has_values;          /* false in FAULT: the fields below are then not published */
     double p_occupied;        /* this window's model probability */
     double p_smooth;          /* smoothed probability (decision input) */
     int32_t count_raw;        /* this window's count model output (follows presence) */
     int32_t count;            /* majority-vote count, for display only */
+    double count_proba[SR_COUNT_N_CLASSES];   /* raw count-model probabilities, sr_count_classes order */
 } node_mqtt_state_t;
 
 /* Start the MQTT client and the publishing task. Call once, after Wi-Fi has an IP address.

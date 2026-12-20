@@ -1,6 +1,7 @@
 """Export one model folder (presence LightGBM + count random forest + decision settings) to C.
 
     python -m src.deploy.export_model                      # models/roomA -> firmware/components/smartroom_model
+    python -m src.deploy.export_model --model-dir models/places/roomC     # a model adapted to a place
     python -m src.deploy.export_model --vectors DIR        # also write test vectors for the gcc check
 
 Steps: load the folder -> flatten both models (``trees.py``) -> verify the flat trees against the
@@ -11,8 +12,12 @@ Verification feeds both sides the same float32 feature values (the board compute
 It passes when every presence decision (p >= threshold) and every count is identical and the largest
 probability difference is at most ``TOLERANCE``.
 
-Folders whose models use the calibration feature (f_calc_decorr) are refused: the board would also need
-the saved baseline, which this exporter does not write.
+Models adapted to a place (``calibration.save_adapted_model``) also use f_calc_decorr. Their saved
+baseline profile is exported as ``sr_baseline_profile`` (and is part of the model id); the board computes
+the feature with smartroom_dsp/sr_calib.c. Such folders have no decision_config.json: they use the
+Room A decision settings, which were chosen on Room A replays and are not tuned per place. Their
+default verification rows are the rows they were trained on: the recipe's Room A windows
+(models/calibration) plus the folder's clip windows.
 """
 
 from __future__ import annotations
@@ -34,13 +39,18 @@ import pandas as pd
 import sklearn
 
 from src.deploy.trees import LEAF, FlatForest, UnsupportedModelError, flatten_forest, flatten_lgbm
+from src.realtime.calibration import CAL_FEATURE, CLIP_WINDOWS_FILE, CalibrationError, load_baseline
 from src.realtime.decision import DecisionConfig
 from src.realtime.features import FEATURE_NAMES
+from src.realtime.parse import N_SUBCARRIERS
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_DIR = ROOT / "models" / "roomA"
 DEFAULT_OUT_DIR = ROOT / "firmware" / "components" / "smartroom_model"
 DEFAULT_DATA = ROOT / "data" / "processed" / "roomA" / "final_dataset.csv"
+DECISION_FILE = "decision_config.json"
+DEFAULT_DECISION = DEFAULT_MODEL_DIR / DECISION_FILE           # used by folders that have none (places)
+CAL_ROOM_A_DATA = ROOT / "models" / "calibration" / "room_a_windows.csv"   # Room A rows with f_calc_decorr
 HEADER_NAME = "sr_model_data.h"
 SOURCE_NAME = "sr_model_data.c"
 TOLERANCE = 1e-6            # largest allowed |probability difference| between flat trees and original model
@@ -55,11 +65,14 @@ class Bundle:
     """Everything that goes into the C files for one model folder."""
 
     name: str                      # folder name, e.g. "roomA"
+    model_dir: Path                # the folder itself
     model_id: str                  # name + CRC32 of the exported numbers, e.g. "roomA-1a2b3c4d"
     presence: FlatForest
     count: FlatForest
     threshold: float               # presence threshold on p_occupied
     decision: DecisionConfig
+    decision_source: Path          # the decision_config.json the settings came from
+    baseline: np.ndarray | None    # (52,) empty-room profile if the models use f_calc_decorr, else None
     presence_model: Any            # the original fitted models, kept for verification
     count_model: Any
 
@@ -88,36 +101,89 @@ def _load_json(path: Path) -> dict[str, Any]:
         raise ExportError(f"cannot read {path}: {exc}") from exc
 
 
-def _check_features(forest: FlatForest, expected: list[str], name: str) -> None:
-    """The model's own feature order must equal the config's, and every feature must be computable."""
+def _check_features(forest: FlatForest, expected: list[str], name: str, known: Sequence[str]) -> None:
+    """The model's own feature order must equal the config's, and every feature must be in ``known``."""
     if list(forest.feature_names) != expected:
         raise ExportError(f"{name} model features {list(forest.feature_names)} differ from config {expected}")
-    unknown = [f for f in expected if f not in FEATURE_NAMES]
+    unknown = [f for f in expected if f not in known]
     if unknown:
-        raise ExportError(f"{name} uses features the exporter cannot support (calibration baseline?): {unknown}")
+        raise ExportError(f"{name} uses features the board cannot compute: {unknown}")
 
 
 def _model_id(name: str, presence: FlatForest, count: FlatForest, threshold: float,
-              decision: DecisionConfig) -> str:
-    """Folder name + CRC32 over every exported number, so the board reports exactly which models it runs."""
+              decision: DecisionConfig, baseline: np.ndarray | None = None) -> str:
+    """Folder name + CRC32 over every exported number, so the board reports exactly which models it runs.
+
+    The baseline profile is included only when there is one, so the Room A id stays what it was.
+    """
     crc = 0
     for forest in (presence, count):
         for arr in (forest.roots, forest.feature, forest.threshold, forest.left, forest.right, forest.leaf_values):
             crc = zlib.crc32(np.ascontiguousarray(arr).tobytes(), crc)
         crc = zlib.crc32(",".join(forest.feature_names).encode(), crc)
     crc = zlib.crc32(json.dumps([threshold, asdict(decision)], sort_keys=True).encode(), crc)
+    if baseline is not None:
+        crc = zlib.crc32(np.ascontiguousarray(baseline, dtype="<f8").tobytes(), crc)
     return f"{name}-{crc:08x}"
 
 
+def _load_baseline(model_dir: Path, config: dict[str, Any], uses_baseline: bool) -> np.ndarray | None:
+    """The folder's baseline profile if the models use f_calc_decorr (checked like predict.py does), else None."""
+    if not uses_baseline:
+        return None
+    if config.get("calibration", {}).get("feature") != CAL_FEATURE:
+        raise ExportError(f"the models use {CAL_FEATURE} but model_config.json has no matching calibration entry")
+    try:
+        baseline = load_baseline(model_dir, config)
+    except (CalibrationError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise ExportError(f"cannot load the baseline of {model_dir}: {exc!r}") from exc
+    if baseline is None:
+        raise ExportError(f"the models use {CAL_FEATURE} but {model_dir} has no saved baseline")
+    if baseline.profile.shape != (N_SUBCARRIERS,):        # also checked by Baseline; the C array needs it
+        raise ExportError(f"baseline profile must have {N_SUBCARRIERS} values")
+    return np.asarray(baseline.profile, dtype=np.float64)
+
+
+def decision_path(model_dir: Path) -> Path:
+    """The decision settings a folder uses: its own decision_config.json, else the Room A one."""
+    own = Path(model_dir) / DECISION_FILE
+    return own if own.exists() else DEFAULT_DECISION
+
+
+def load_decision(model_dir: Path) -> DecisionConfig:
+    """The DecisionConfig a folder uses (see decision_path); ExportError if it cannot be read."""
+    try:
+        return DecisionConfig(**_load_json(decision_path(model_dir))["config"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ExportError(f"bad decision settings for {model_dir}: {exc!r}") from exc
+
+
+def exported_model_id(component_dir: Path = DEFAULT_OUT_DIR) -> str:
+    """SR_MODEL_ID in a component's generated sr_model_data.h: the model the firmware will run."""
+    header = component_dir / "include" / HEADER_NAME
+    try:
+        lines = header.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ExportError(f"cannot read {header}: {exc}") from exc
+    for line in lines:
+        if line.startswith("#define SR_MODEL_ID "):
+            return line.split('"')[1]
+    raise ExportError(f"SR_MODEL_ID not found in {header}")
+
+
 def load_bundle(model_dir: Path) -> Bundle:
-    """Load and check a model folder (model_config.json, both joblib models, decision_config.json)."""
+    """Load and check a model folder (model_config.json, both joblib models, decision settings, baseline).
+
+    Decision settings: the folder's decision_config.json, else the Room A one (DEFAULT_DECISION).
+    """
     config = _load_json(model_dir / "model_config.json")
+    decision_source = decision_path(model_dir)
     try:
         presence_cfg, count_cfg = config["presence"], config["count"]
         threshold = float(presence_cfg["threshold"])
         presence_model = joblib.load(model_dir / presence_cfg["model_file"])
         count_model = joblib.load(model_dir / count_cfg["model_file"])
-        decision = DecisionConfig(**_load_json(model_dir / "decision_config.json")["config"])
+        decision = DecisionConfig(**_load_json(decision_source)["config"])
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise ExportError(f"cannot load {model_dir}: {exc!r}") from exc
     if not 0.0 < threshold < 1.0:
@@ -136,15 +202,34 @@ def load_bundle(model_dir: Path) -> Bundle:
         count.check()
     except UnsupportedModelError as exc:
         raise ExportError(str(exc)) from exc
-    _check_features(presence, list(presence_cfg["features"]), "presence")
-    _check_features(count, list(count_cfg["features"]), "count")
+    known = (*FEATURE_NAMES, CAL_FEATURE)
+    _check_features(presence, list(presence_cfg["features"]), "presence", known)
+    _check_features(count, list(count_cfg["features"]), "count", known)
     if presence.kind != "lgbm_binary" or count.kind != "rf_mean":
         raise ExportError("expected a LightGBM presence model and a random-forest count model")
+    baseline = _load_baseline(model_dir, config,
+                              CAL_FEATURE in (*presence.feature_names, *count.feature_names))
 
     name = model_dir.name
-    return Bundle(name=name, model_id=_model_id(name, presence, count, threshold, decision),
+    return Bundle(name=name, model_dir=model_dir, model_id=_model_id(name, presence, count, threshold, decision, baseline),
                   presence=presence, count=count, threshold=threshold, decision=decision,
+                  decision_source=decision_source, baseline=baseline,
                   presence_model=presence_model, count_model=count_model)
+
+
+def default_data(model_dir: Path, bundle: Bundle) -> pd.DataFrame:
+    """Verification rows when --data is not given.
+
+    Base models: the Room A feature table. Models with a baseline: the rows they were trained on, i.e.
+    the recipe's Room A windows (which carry f_calc_decorr) plus the folder's clip windows if present.
+    """
+    if bundle.baseline is None:
+        return pd.read_csv(DEFAULT_DATA)
+    parts = [pd.read_csv(CAL_ROOM_A_DATA)]
+    clips = model_dir / CLIP_WINDOWS_FILE
+    if clips.exists():
+        parts.append(pd.read_csv(clips))
+    return pd.concat(parts, ignore_index=True)
 
 
 # ----------------------------------------------------------------------------- verification
@@ -256,12 +341,42 @@ def _forest_c(prefix: str, forest: FlatForest, kind: str) -> str:
     )
 
 
+def _shown(path: Path) -> str:
+    """Path for the generated comments: relative to the project (forward slashes), else as given."""
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _baseline_header(b: Bundle) -> str:
+    """Header lines that say whether the models use f_calc_decorr, and declare the profile if they do."""
+    head = "/* Calibration: 1 if the models use f_calc_decorr against sr_baseline_profile (a place model). */\n"
+    if b.baseline is None:
+        return head + "#define SR_MODEL_USES_BASELINE 0\n"
+    return (head + "#define SR_MODEL_USES_BASELINE 1\n"
+            f"#define SR_BASELINE_N {b.baseline.size}\n"
+            "extern const double sr_baseline_profile[SR_BASELINE_N];   /* empty-room level per subcarrier */\n")
+
+
+def _baseline_source(b: Bundle) -> str:
+    """The baseline profile array (exact doubles), or nothing for models without one."""
+    if b.baseline is None:
+        return ""
+    if not np.isfinite(b.baseline).all():
+        raise ExportError("cannot write a non-finite baseline value to C")
+    values = _wrap([c_double(v) for v in b.baseline], 4)
+    return f"\nconst double sr_baseline_profile[SR_BASELINE_N] = {{\n{values}\n}};\n"
+
+
 def render_header(b: Bundle) -> str:
-    """Contents of sr_model_data.h: model id, feature order, threshold, count classes, decision settings."""
+    """Contents of sr_model_data.h: model id, feature order, threshold, count classes, decision settings,
+    and the calibration baseline (if any)."""
     d = b.decision
     guard = "SR_MODEL_DATA_H"
+    decision_from = _shown(b.decision_source)
     return f"""/*
- * {HEADER_NAME} - GENERATED by `python -m src.deploy.export_model` from models/{b.name}. Do not edit.
+ * {HEADER_NAME} - GENERATED by `python -m src.deploy.export_model` from {_shown(b.model_dir)}. Do not edit.
  */
 #ifndef {guard}
 #define {guard}
@@ -287,7 +402,8 @@ extern const sr_forest_t sr_count_model;
 extern const char *const sr_count_feature_names[SR_COUNT_N_FEATURES];
 extern const int32_t sr_count_classes[SR_COUNT_N_CLASSES];
 
-/* Decision layer (src/realtime/decision.py, models/{b.name}/decision_config.json). */
+{_baseline_header(b)}
+/* Decision layer (src/realtime/decision.py, {decision_from}). */
 #define SR_DECISION_SMOOTH_WINDOWS {d.smooth_windows}
 #define SR_DECISION_ON_THRESHOLD {c_double(d.on_threshold)}
 #define SR_DECISION_OFF_THRESHOLD {c_double(d.off_threshold)}
@@ -309,7 +425,7 @@ def render_source(b: Bundle) -> str:
     names = lambda forest: _wrap([f'"{n}"' for n in forest.feature_names], 1)   # noqa: E731
     classes = ", ".join(str(c) for c in b.count.classes)
     return f"""/*
- * {SOURCE_NAME} - GENERATED by `python -m src.deploy.export_model` from models/{b.name}. Do not edit.
+ * {SOURCE_NAME} - GENERATED by `python -m src.deploy.export_model` from {_shown(b.model_dir)}. Do not edit.
  * Model id {b.model_id}. Presence: {b.presence.n_trees} trees, {b.presence.n_nodes} nodes.
  * Count: {b.count.n_trees} trees, {b.count.n_nodes} nodes. Thresholds are the largest float32 <= the trained ones.
  */
@@ -324,7 +440,7 @@ const char *const sr_count_feature_names[SR_COUNT_N_FEATURES] = {{
 }};
 
 const int32_t sr_count_classes[SR_COUNT_N_CLASSES] = {{{classes}}};
-
+{_baseline_source(b)}
 /* ---- presence (LightGBM) ---- */
 {_forest_c("presence", b.presence, "SR_LGBM_BINARY")}
 /* ---- count (random forest) ---- */
@@ -375,19 +491,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR, help="model folder to export")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR, help="ESP-IDF component folder")
-    parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="feature table used for verification")
+    parser.add_argument("--data", type=Path, default=None,
+                        help="feature table used for verification (default: see default_data)")
     parser.add_argument("--vectors", type=Path, default=None, help="also write gcc test vectors to this folder")
     args = parser.parse_args(argv)
 
     try:
         bundle = load_bundle(args.model_dir)
-        data = pd.read_csv(args.data)
+        data = pd.read_csv(args.data) if args.data is not None else default_data(args.model_dir, bundle)
         checks = verify(bundle, data)
     except (ExportError, OSError, pd.errors.ParserError) as exc:
         print(f"export failed: {exc}", file=sys.stderr)
         return 1
 
     print(f"model id {bundle.model_id}  (exported {date.today().isoformat()})")
+    print(f"  decision settings from {_shown(bundle.decision_source)}")
+    print(f"  calibration baseline: {'exported (f_calc_decorr on the board)' if bundle.baseline is not None else 'none'}")
     for c in checks:
         print(f"  {c.model:<28} rows {c.rows:>5}  max |dp| {c.max_abs_diff:.2e}  "
               f"label mismatches {c.label_mismatches}  {'OK' if c.passed else 'FAIL'}")

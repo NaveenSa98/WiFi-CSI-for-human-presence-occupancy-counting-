@@ -7,24 +7,26 @@ catch every kind of wrong expectation. Skipped when gcc or the recordings are no
 from __future__ import annotations
 
 import dataclasses
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from src.deploy import export_selftest as es
-from src.deploy.parity import DSP_DIR, FIRMWARE, MODEL_COMPONENT, _env_for, find_gcc
+from src.deploy.export_model import exported_model_id, load_bundle
+from src.deploy.parity import FIRMWARE, find_gcc
 from src.realtime.features import FEATURE_NAMES
 from src.realtime.predict import OccupancyModel
 
 GCC = find_gcc()
 NODE_MAIN = FIRMWARE / "smartroom_node" / "main"
-RUNNER = FIRMWARE / "tests" / "test_selftest.c"
 HAVE_DATA = all((es.RAW_DIR / c).is_file() for c in es.DEFAULT_CASES)
+# These tests are about the Room A models; after deploy_place with another folder they do not apply.
+ROOM_A_DEPLOYED = HAVE_DATA and exported_model_id() == load_bundle(es.MODEL_DIR).model_id
 
 pytestmark = [pytest.mark.skipif(GCC is None, reason="gcc not found"),
-              pytest.mark.skipif(not HAVE_DATA, reason="recordings not present")]
+              pytest.mark.skipif(not HAVE_DATA, reason="recordings not present"),
+              pytest.mark.skipif(not ROOM_A_DEPLOYED, reason="the firmware holds another model (deploy_place)")]
 
 
 @pytest.fixture(scope="module")
@@ -35,23 +37,10 @@ def cases() -> list[es.Case]:
 
 
 def run_selftest(work: Path, model_id: str, cases: list[es.Case]) -> subprocess.CompletedProcess:
-    """Write the data, build the runner with node_selftest.c and both components, run it.
-
-    node_selftest.c/.h are copied next to the data, because node_selftest.c includes
-    "selftest_data.h" from its own folder first."""
+    """Write the data into work, build the self-test with it and the component's model, run it."""
     work.mkdir(parents=True, exist_ok=True)
     es.write_c(model_id, cases, work)
-    for name in ("node_selftest.c", "node_selftest.h"):
-        shutil.copy(NODE_MAIN / name, work / name)
-    sources = [RUNNER, work / "node_selftest.c", work / es.SOURCE_NAME,
-               *sorted(DSP_DIR.glob("*.c")), *sorted(MODEL_COMPONENT.glob("*.c"))]
-    exe = work / "test_selftest.exe"
-    cmd = [GCC, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
-           f"-I{work}", f"-I{DSP_DIR / 'include'}", f"-I{MODEL_COMPONENT / 'include'}",
-           *map(str, sources), "-lm", "-o", str(exe)]
-    build = subprocess.run(cmd, env=_env_for(GCC), capture_output=True, text=True)
-    assert build.returncode == 0, build.stderr
-    return subprocess.run([str(exe)], env=_env_for(GCC), capture_output=True, text=True)
+    return es.run_on_pc(GCC, work, data_dir=work)
 
 
 def with_window(case: es.Case, index: int, **changes) -> es.Case:

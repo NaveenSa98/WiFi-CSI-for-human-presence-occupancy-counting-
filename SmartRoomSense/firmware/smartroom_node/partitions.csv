@@ -1,0 +1,8 @@
+# SmartRoomSense node: ESP-IDF's single-app-large table with a 4 MB app partition (8 MB flash).
+# nvs and phy_init keep the stock positions (0x9000, 0xf000), so saved Wi-Fi data stays valid.
+# A model calibrated for a place has a much larger count forest (~0.8 MB) than Room A's, so the
+# stock 1.5 MB app partition is too small for it.
+# Name,   Type, SubType, Offset,  Size,     Flags
+nvs,      data, nvs,     0x9000,  0x6000,
+phy_init, data, phy,     0xf000,  0x1000,
+factory,  app,  factory, 0x10000, 0x400000,
