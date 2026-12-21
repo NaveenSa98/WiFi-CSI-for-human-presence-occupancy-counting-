@@ -1,5 +1,5 @@
 // Timeline card: the last 10 minutes of P(occupied) (line + area, dashed presence threshold), the
-// people count as a colour strip and, in board mode, the board's device (relay) state as a second strip.
+// people count as a colour strip and, in board mode, the board's device (LED) state as a second strip.
 // Hover shows the window under the pointer. The time axis moves with the clock, so after a stream loss
 // the line visibly stops instead of looking current.
 
@@ -57,10 +57,10 @@ const TEMPLATE = `
       </div>
     </div>
     <div data-ref="deviceRow" class="-mt-2 flex items-start" hidden>
-      <div class="w-[28px] pr-1.5 text-right text-[10px] leading-[16px] text-neutral-600">relay</div>
+      <div class="w-[28px] pr-1.5 text-right text-[10px] leading-[16px] text-neutral-600">LED</div>
       <div class="min-w-0 flex-1">
         <svg data-ref="deviceStrip" viewBox="0 0 ${VB_W} 16" preserveAspectRatio="none" class="block h-[16px] w-full rounded-sm"
-             aria-label="Device (relay) state over the last 10 minutes"></svg>
+             aria-label="Device (LED) state over the last 10 minutes"></svg>
       </div>
     </div>
     <div class="-mt-2.5 flex items-start">
@@ -73,7 +73,7 @@ const TEMPLATE = `
     </div>
     <div data-ref="deviceLegend" class="-mt-2 flex flex-wrap justify-end gap-3 text-[11px] text-neutral-400" hidden>
       ${Object.entries(DEVICE_FILLS).map(([name, fill]) => `<span class="flex items-center gap-1.5">
-        <i class="inline-block size-[10px] rounded-[2px]" style="background:${fill}"></i>relay ${name === "FAULT" ? "ON (FAULT)" : name}</span>`).join("")}
+        <i class="inline-block size-[10px] rounded-[2px]" style="background:${fill}"></i>device (LED) ${name === "FAULT" ? "ON (FAULT)" : name}</span>`).join("")}
     </div>
   </section>`;
 
@@ -167,7 +167,7 @@ export function mountTimeline(root, store) {
         `${amountText(visible.length * HOP_S)} of data`
       : "No data yet";
 
-    // Board mode: relay strip from the device spans, clipped to the 10 minutes shown.
+    // Board mode: device (LED) strip from the device spans, clipped to the 10 minutes shown.
     const board = mode === "board";
     ref("deviceRow").hidden = !board;
     ref("deviceLegend").hidden = !board;
@@ -184,7 +184,7 @@ export function mountTimeline(root, store) {
         .join("");
       const total = spans.reduce((sum, s) => sum + (s.end - s.start), 0);
       const on = spans.filter((s) => s.state !== "OFF").reduce((sum, s) => sum + (s.end - s.start), 0);
-      if (total > 0) occ += ` · relay ON ${Math.round((100 * on) / total)}% of ${amountText(total / 1000)}`;
+      if (total > 0) occ += ` · device (LED) ON ${Math.round((100 * on) / total)}% of ${amountText(total / 1000)}`;
     }
     ref("occ").textContent = occ;
   }

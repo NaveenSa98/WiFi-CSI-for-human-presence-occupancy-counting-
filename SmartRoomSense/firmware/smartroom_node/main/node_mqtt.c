@@ -271,7 +271,7 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         break;
     case MQTT_EVENT_DISCONNECTED:
         if (atomic_exchange(&s_connected, false)) {
-            ESP_LOGW(TAG, "lost the broker; retrying every %d s (relay keeps working)",
+            ESP_LOGW(TAG, "lost the broker; retrying every %d s (device output keeps working)",
                      NODE_MQTT_RECONNECT_MS / 1000);
         } else {
             ESP_LOGW(TAG, "broker %s not reachable; retrying in %d s",

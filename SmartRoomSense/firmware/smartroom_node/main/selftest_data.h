@@ -10,7 +10,7 @@
 #include "sr_dsp_consts.h"
 
 /* Model the expected results were made with; must equal SR_MODEL_ID. */
-#define NODE_SELFTEST_MODEL_ID "roomA-0056b626"
+#define NODE_SELFTEST_MODEL_ID "roomA-4f73f546"
 #define NODE_SELFTEST_N_CASES 2
 /* 1: the model uses a baseline and every window's f_calc_decorr is checked too. */
 #define NODE_SELFTEST_HAS_DECORR 0

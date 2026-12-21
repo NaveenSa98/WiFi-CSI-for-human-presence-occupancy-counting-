@@ -1,10 +1,11 @@
-/* Processing task: CSI packets -> pipeline -> features -> models -> decision -> relay.
+/* Processing task: CSI packets -> pipeline -> features -> models -> decision -> device output
+ * (status LED, plus the relay if NODE_RELAY_ENABLED).
  *
  * Everything here runs in one task on core 1, so the pipeline, model and decider state need no
  * locks. Clock of the decision layer: the board's monotonic clock (esp_timer), for window updates
  * and fault checks alike. The packet clock cannot be used for the fault check, because it stops
- * when packets stop. Windows still arrive every 2.5 s of stream time, so the 120 s OFF hold and
- * the 15 s fault limit mean the same as in Python, up to the processing delay of a window. */
+ * when packets stop. Windows still arrive every 2.5 s of stream time, so the OFF hold and the
+ * 15 s fault limit mean the same as in Python, up to the processing delay of a window. */
 #include "node_proc.h"
 
 #include <inttypes.h>
@@ -18,6 +19,7 @@
 
 #include "node_config.h"
 #include "node_csi.h"
+#include "node_led.h"
 #include "node_mqtt.h"
 #include "node_relay.h"
 #include "node_selftest.h"
@@ -40,6 +42,7 @@ static sr_decider_t s_decider;
 
 static bool s_initialised;
 static bool s_model_ok;
+static bool s_device_on;        /* device state last commanded (processing task only) */
 
 /* Statistics for one report period. */
 typedef struct {
@@ -72,19 +75,36 @@ static const char *state_name(sr_state_t state)
     }
 }
 
-/* Drive the relay from a decision (the only path from the model to the relay), then hand the
- * decision to MQTT. pred is this window's model output, or NULL for a FAULT from the check. */
-static void apply_decision(const sr_decision_t *dec, const sr_prediction_t *pred)
+/* Show a decision on the device outputs: the LED always, the relay only if NODE_RELAY_ENABLED.
+ * Returns the device state now commanded: the relay's when it is enabled, else the decision's
+ * (the LED is the stand-in for the device; an LED error does not change what was decided). */
+static bool drive_outputs(const sr_decision_t *dec)
 {
+    const esp_err_t led_err = node_led_show(dec->state);
+    if (led_err != ESP_OK && led_err != ESP_ERR_INVALID_STATE) {    /* INVALID_STATE: init failed, logged once */
+        ESP_LOGE(TAG, "LED: %s", esp_err_to_name(led_err));
+    }
+#if NODE_RELAY_ENABLED
     const esp_err_t err = node_relay_set(dec->device_on != 0);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "relay: %s", esp_err_to_name(err));
     }
+    return node_relay_is_on();
+#else
+    return dec->device_on != 0;
+#endif
+}
+
+/* Drive the outputs from a decision (the only path from the model to them), then hand the
+ * decision to MQTT. pred is this window's model output, or NULL for a FAULT from the check. */
+static void apply_decision(const sr_decision_t *dec, const sr_prediction_t *pred)
+{
+    s_device_on = drive_outputs(dec);
     const bool values = dec->has_values != 0 && pred != NULL;
     node_mqtt_state_t msg = {
         .uptime_s = now_s(),
         .state = dec->state,
-        .device_on = node_relay_is_on(),
+        .device_on = s_device_on,
         .has_values = values,
         .p_occupied = values ? pred->p_occupied : 0.0,
         .p_smooth = values ? dec->p_smooth : 0.0,
@@ -99,7 +119,7 @@ static void apply_decision(const sr_decision_t *dec, const sr_prediction_t *pred
     node_mqtt_post_state(&msg);         /* copies only; never waits for the network */
 }
 
-/* Pipeline callback for the live stream: one finished window -> decision -> relay. */
+/* Pipeline callback for the live stream: one finished window -> decision -> device output. */
 static void on_window(const sr_window_t *w, void *arg)
 {
     period_stats_t *stats = (period_stats_t *)arg;
@@ -166,14 +186,14 @@ static void report(const period_stats_t *stats, double period_s,
              "pkt/s %.1f | gaps>50ms %" PRIu32 ", max gap %.1f ms | dropped %" PRIu32
              ", bad_len %" PRIu32 ", out_of_range %" PRIu32 " | queue peak %" PRIu32 "/%d"
              " | windows %" PRIu32 ", errors %" PRIu32 ", restarts %" PRIu32 " (stale %" PRIu32 ")"
-             " | cpu %.1f%%, max window %.1f ms | state %s, relay %s"
+             " | cpu %.1f%%, max window %.1f ms | state %s, device %s"
              " | heap %u (min %u) | rssi %d | stack free %u",
              stats->packets / period_s, stats->gaps, stats->max_gap_us / 1000.0,
              now->dropped - before->dropped, now->bad_len - before->bad_len,
              now->out_of_range - before->out_of_range, stats->queue_peak, NODE_CSI_QUEUE_LEN,
              stats->windows, stats->window_errors, stats->restarts, stats->stale_windows,
              100.0 * (double)stats->busy_us / (period_s * 1e6), (double)stats->max_window_us / 1000.0,
-             state_name(s_decider.state), node_relay_is_on() ? "ON" : "OFF",
+             state_name(s_decider.state), s_device_on ? "ON" : "OFF",
              (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
              node_wifi_rssi(), (unsigned)uxTaskGetStackHighWaterMark(NULL));
 }
@@ -297,8 +317,11 @@ esp_err_t node_proc_start(void)
         .off_hold_s = SR_DECISION_OFF_HOLD_S,
         .fault_after_s = SR_DECISION_FAULT_AFTER_S,
         .count_windows = SR_DECISION_COUNT_WINDOWS,
+        .off_reset_windows = SR_DECISION_OFF_RESET_WINDOWS,
+        .off_reset_spike_windows = SR_DECISION_OFF_RESET_SPIKE_WINDOWS,
     };
-    /* Start OFF (the relay is OFF), with the clock at now: FAULT if no window within 15 s. */
+    /* Start OFF (outputs OFF: the LED shows blue until the first decision), with the clock at now:
+     * FAULT if no window within 15 s. */
     if (sr_decider_init(&s_decider, &cfg, 0, now_s()) != SR_OK) {
         ESP_LOGE(TAG, "decision config rejected");
         return ESP_ERR_INVALID_ARG;

@@ -12,7 +12,8 @@ int sr_decision_config_check(const sr_decision_config_t *c)
         return SR_ERR_ARG;
     }
     if (c->smooth_windows < 1 || c->smooth_windows > SR_DECISION_MAX_WINDOWS
-        || c->count_windows < 1 || c->count_windows > SR_DECISION_MAX_WINDOWS || c->on_windows < 1) {
+        || c->count_windows < 1 || c->count_windows > SR_DECISION_MAX_WINDOWS || c->on_windows < 1
+        || c->off_reset_windows < 1 || c->off_reset_spike_windows < 1) {
         return SR_ERR_ARG;
     }
     /* written so that NaN fails every test */
@@ -34,6 +35,7 @@ static void clear_history(sr_decider_t *d)
     d->p_head = d->p_len = 0;
     d->c_head = d->c_len = 0;
     d->occupied_run = 0;
+    d->not_empty_run = 0;
     d->has_empty_since = 0;
     d->empty_since = 0.0;
 }
@@ -150,8 +152,8 @@ int sr_decider_update(sr_decider_t *d, double time_s, double p_occupied, int32_t
     push_int(d->c_buf, &d->c_head, &d->c_len, cfg->count_windows, count);
     double p_smooth = python_sum(d->p_buf, d->p_head, d->p_len, cfg->smooth_windows) / (double)d->p_len;
 
-    /* A switch needs an unbroken run of clear evidence; any other reading (including one in the
-     * band off_threshold <= p_smooth < on_threshold) breaks the run. */
+    /* ON needs an unbroken run of occupied readings; any other reading (including one in the band
+     * off_threshold <= p_smooth < on_threshold) breaks it. */
     if (p_smooth >= cfg->on_threshold) {
         if (d->occupied_run < INT32_MAX) {
             d->occupied_run += 1;
@@ -159,13 +161,22 @@ int sr_decider_update(sr_decider_t *d, double time_s, double p_occupied, int32_t
     } else {
         d->occupied_run = 0;
     }
+    /* Empty timer (rule 4): an empty reading starts it and ends the run of non-empty readings; it
+     * restarts after off_reset_spike_windows occupied readings in a row, or after off_reset_windows
+     * non-empty readings in a row. */
     if (p_smooth < cfg->off_threshold) {
+        d->not_empty_run = 0;
         if (!d->has_empty_since) {
             d->has_empty_since = 1;
             d->empty_since = time_s;
         }
     } else {
-        d->has_empty_since = 0;
+        if (d->not_empty_run < INT32_MAX) {
+            d->not_empty_run += 1;
+        }
+        if (d->occupied_run >= cfg->off_reset_spike_windows || d->not_empty_run >= cfg->off_reset_windows) {
+            d->has_empty_since = 0;
+        }
     }
 
     if (d->state == SR_STATE_OFF && d->occupied_run >= cfg->on_windows) {

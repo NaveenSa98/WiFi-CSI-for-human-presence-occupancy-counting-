@@ -13,7 +13,8 @@
  *       decision with the exported settings). --samples: raw float32 window samples, window after window.
  *       --follows: count follows presence (default 1, as on the board and in the dashboard).
  *   test_pipeline decide IN OUT
- *       IN lines: "config,smooth,on,off,on_windows,hold_s,fault_s,count_windows,start_on,start_s",
+ *       IN lines: "config,smooth,on,off,on_windows,hold_s,fault_s,count_windows,off_reset_windows,
+ *       off_reset_spike_windows,start_on,start_s",
  *       "u,time_s,p,count" (update) or "c,time_s" (fault check). OUT: one line per input line.
  *   test_pipeline decorr BASELINE SAMPLES OUT
  *       f_calc_decorr (sr_calib) of float32 windows against a 52-value baseline profile (see mode_decorr).
@@ -160,7 +161,8 @@ static int mode_run(int argc, char **argv)
     const sr_decision_config_t cfg = {SR_DECISION_SMOOTH_WINDOWS, SR_DECISION_ON_THRESHOLD,
                                       SR_DECISION_OFF_THRESHOLD, SR_DECISION_ON_WINDOWS,
                                       SR_DECISION_OFF_HOLD_S, SR_DECISION_FAULT_AFTER_S,
-                                      SR_DECISION_COUNT_WINDOWS};
+                                      SR_DECISION_COUNT_WINDOWS, SR_DECISION_OFF_RESET_WINDOWS,
+                                      SR_DECISION_OFF_RESET_SPIKE_WINDOWS};
     if (sr_predictor_init(&g_ctx.predictor) != SR_OK || sr_decider_init(&g_ctx.decider, &cfg, 0, 0.0) != SR_OK
         || sr_pipeline_init(&g_pipe, SR_WARMUP_S) != SR_OK) {
         fprintf(stderr, "initialisation failed\n");
@@ -328,15 +330,16 @@ static int mode_decide(const char *in_path, const char *out_path)
     int ready = 0, status = 0;
     while (status == 0 && fgets(line, sizeof line, in) != NULL) {
         int n = split_csv(line, f, MAX_FIELDS);
-        double a[9];
+        double a[11];
         int bad = 0;
-        for (int i = 1; i < n && i <= 9; ++i) {
+        for (int i = 1; i < n && i <= 11; ++i) {
             bad |= parse_double(f[i], &a[i - 1]);
         }
         sr_decision_t dec;
-        if (strcmp(f[0], "config") == 0 && n == 10 && !bad) {
-            sr_decision_config_t cfg = {(int32_t)a[0], a[1], a[2], (int32_t)a[3], a[4], a[5], (int32_t)a[6]};
-            int rc = sr_decider_init(&d, &cfg, (int)a[7], a[8]);
+        if (strcmp(f[0], "config") == 0 && n == 12 && !bad) {
+            sr_decision_config_t cfg = {(int32_t)a[0], a[1], a[2], (int32_t)a[3], a[4], a[5], (int32_t)a[6],
+                                        (int32_t)a[7], (int32_t)a[8]};
+            int rc = sr_decider_init(&d, &cfg, (int)a[9], a[10]);
             ready = rc == SR_OK;
             fprintf(out, "config,%d\n", rc);
         } else if (strcmp(f[0], "u") == 0 && n == 4 && !bad && ready) {

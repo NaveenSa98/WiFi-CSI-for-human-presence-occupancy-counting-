@@ -3,3 +3,5 @@ dependencies:
   idf: ">=5.5"
   # Pinned to the version the recorder used, so the gain handling is identical.
   esp_csi_gain_ctrl: "==0.1.5"
+  # On-board WS2812 RGB LED (GPIO 48) as the device-state indicator.
+  espressif/led_strip: "^3.0.0"

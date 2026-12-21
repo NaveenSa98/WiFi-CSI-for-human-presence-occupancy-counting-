@@ -19,13 +19,24 @@
 /* Health log on the serial monitor. */
 #define NODE_REPORT_PERIOD_MS      5000
 
+/* Device-state indicator: the on-board WS2812 RGB LED on GPIO 48 (espressif/led_strip component).
+ * blue = starting (no decision yet), off = device OFF, white = device ON (like the light it stands
+ * for; all three channels at NODE_LED_BRIGHTNESS, ~3 x 8 mA at 100), red = FAULT (device ON).
+ * It stands in for the controlled light; it is always used. */
+#define NODE_LED_GPIO              48
+#define NODE_LED_BRIGHTNESS        100  /* 1-255 per colour channel; 255 is glaring at close range */
+
+/* Relay output. 0 = disabled: the LED is the only device output and GPIO 4 is never touched
+ * (relay switching caused brownout resets on 2026-12-21). 1 = the relay follows the decision too. */
+#define NODE_RELAY_ENABLED         0
+
 /* Relay module: 1 channel, low-level trigger, IN wired to GPIO 4 (VCC -> 3V3, GND -> GND).
  * Low level = relay energised (device ON); high level = released (device OFF). */
 #define NODE_RELAY_GPIO            4
 #define NODE_RELAY_ACTIVE_LEVEL    0
 
 /* 1 = click test at boot (relay ON/OFF NODE_RELAY_TEST_CYCLES times) to check the wiring.
- * Step 2 only; set to 0 once the wiring is confirmed. */
+ * Step 2 only; set to 0 once the wiring is confirmed. Only used when NODE_RELAY_ENABLED is 1. */
 #define NODE_RELAY_SELFTEST        0
 #define NODE_RELAY_TEST_CYCLES     3
 #define NODE_RELAY_TEST_HALF_MS    1000

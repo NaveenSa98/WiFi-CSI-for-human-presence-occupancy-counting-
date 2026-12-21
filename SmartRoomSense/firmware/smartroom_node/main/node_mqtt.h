@@ -1,4 +1,5 @@
-/* MQTT reporting: the latest decision goes to the broker on the PC; the relay never depends on it.
+/* MQTT reporting: the latest decision goes to the broker on the PC; the device output (LED / relay)
+ * never depends on it.
  *
  * The processing task only copies a small struct (node_mqtt_post_state, never blocks); a separate
  * low-priority task formats the JSON and publishes it. If the broker is unreachable, messages are
@@ -15,7 +16,7 @@
 typedef struct {
     double uptime_s;          /* board clock (s since boot) when the decision was made */
     sr_state_t state;         /* OFF / ON / FAULT */
-    bool device_on;           /* relay output after this decision */
+    bool device_on;           /* device state commanded after this decision (LED; the relay if enabled) */
     bool has_values;          /* false in FAULT: the fields below are then not published */
     double p_occupied;        /* this window's model probability */
     double p_smooth;          /* smoothed probability (decision input) */

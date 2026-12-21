@@ -2,10 +2,10 @@
  * sr_decision.h - decision layer: per-window presence probabilities -> a stable device ON/OFF state.
  *
  * A line-by-line port of src/realtime/decision.py (PresenceDecider); see its docstring for the rules:
- * smoothing, hysteresis, fast ON, slow OFF and the FAULT fail-safe. Rule behind them: a switch needs an
- * unbroken run of clear evidence, and an "unsure" reading (off_threshold <= p_smooth < on_threshold)
- * breaks the run, so an unsure stretch keeps the current state.
- * Times are stream seconds (window end times).
+ * smoothing, hysteresis, fast ON, slow OFF and the FAULT fail-safe. An "unsure" reading
+ * (off_threshold <= p_smooth < on_threshold) breaks the occupied run (no ON). A running empty timer is
+ * restarted by off_reset_spike_windows occupied readings in a row or by off_reset_windows non-empty
+ * readings in a row (no OFF). Times are stream seconds (window end times).
  */
 #ifndef SR_DECISION_H
 #define SR_DECISION_H
@@ -32,9 +32,11 @@ typedef struct {
     double on_threshold;             /* p_smooth >= this: an occupied window */
     double off_threshold;            /* p_smooth < this: an empty window (<= on_threshold) */
     int32_t on_windows;              /* occupied windows in a row needed to switch ON */
-    double off_hold_s;               /* seconds of uninterrupted empty windows needed to switch OFF */
+    double off_hold_s;               /* seconds the empty timer must run to switch OFF */
     double fault_after_s;            /* seconds without a window before FAULT */
     int32_t count_windows;           /* windows in the count majority vote */
+    int32_t off_reset_windows;       /* non-empty windows in a row that restart the empty timer (>= 1) */
+    int32_t off_reset_spike_windows; /* occupied windows in a row that alone restart it (>= 1) */
 } sr_decision_config_t;
 
 /* The state after one window or fault check (decision.py Decision). */
@@ -57,6 +59,7 @@ typedef struct {
     int32_t c_buf[SR_DECISION_MAX_WINDOWS];     /* ring of the last count_windows counts */
     int32_t c_head, c_len;
     int32_t occupied_run;                       /* occupied windows in a row (saturates) */
+    int32_t not_empty_run;                      /* non-empty windows in a row (saturates) */
     int has_empty_since;
     double empty_since;                         /* start of the current run of empty windows */
     double last_s;                              /* time of the last window (or the start time) */

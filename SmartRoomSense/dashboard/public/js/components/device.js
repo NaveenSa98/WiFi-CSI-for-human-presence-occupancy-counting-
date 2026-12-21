@@ -1,5 +1,6 @@
-// Device card (board mode only): what the ESP32-S3 decided and did with the relay, whether the board is
-// online, and facts about it. The relay is switched by the board alone; this card only shows it.
+// Device card (board mode only): what the ESP32-S3 decided and showed on its device output (the
+// on-board status LED, standing in for the light), whether the board is online, and facts about it.
+// The output is switched by the board alone; this card only shows it.
 // Text from the board is always set with textContent (it comes over the network).
 
 const STALE_S = 7.5;                          // 3 missed windows (board.LOST_AFTER_S)
@@ -7,7 +8,7 @@ const STALE_S = 7.5;                          // 3 missed windows (board.LOST_AF
 const TEMPLATE = `
   <section class="card flex flex-col gap-4 p-6" hidden>
     <div class="flex items-center justify-between">
-      <span class="kicker">DEVICE · RELAY</span><span class="tag" data-ref="link"></span>
+      <span class="kicker">DEVICE (LED)</span><span class="tag" data-ref="link"></span>
     </div>
     <div class="flex flex-wrap items-baseline gap-3">
       <span data-ref="word" class="text-[32px] leading-none font-medium transition-opacity">–</span>
@@ -78,7 +79,7 @@ function facts(device, age) {
 function warning(device) {
   const parts = [];
   if (device.online === false) {
-    parts.push("Board offline (last will): no power or no Wi-Fi. The relay's real state is unknown.");
+    parts.push("Board offline (last will): no power or no Wi-Fi. The device (LED)'s real state is unknown.");
   } else if (device.state === "FAULT") {
     parts.push(device.sensor === "model_failed"
       ? "The board's model self-test failed: it keeps the device ON (fail-safe)."
@@ -145,8 +146,8 @@ export function mountDevice(root, store) {
     ref("word").style.color = look.color;
     ref("word").style.opacity = stale ? "0.45" : "1";
     setText(ref("why"), stale ? `${look.why} · last known` : look.why);
-    setText(ref("decided"), device.p_smooth === null ? "Relay " + (device.device_on ? "ON" : "OFF")
-      : `Relay ${device.device_on ? "ON" : "OFF"} · smoothed P ${device.p_smooth.toFixed(2)} · ` +
+    setText(ref("decided"), device.p_smooth === null ? "Device (LED) " + (device.device_on ? "ON" : "OFF")
+      : `Device (LED) ${device.device_on ? "ON" : "OFF"} · smoothed P ${device.p_smooth.toFixed(2)} · ` +
         `count ${device.count} (vote of recent windows)`);
     renderFacts(ref("facts"), facts(device, age));
 

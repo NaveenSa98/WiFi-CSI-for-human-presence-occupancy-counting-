@@ -411,6 +411,8 @@ extern const int32_t sr_count_classes[SR_COUNT_N_CLASSES];
 #define SR_DECISION_OFF_HOLD_S {c_double(d.off_hold_s)}
 #define SR_DECISION_FAULT_AFTER_S {c_double(d.fault_after_s)}
 #define SR_DECISION_COUNT_WINDOWS {d.count_windows}
+#define SR_DECISION_OFF_RESET_WINDOWS {d.off_reset_windows}
+#define SR_DECISION_OFF_RESET_SPIKE_WINDOWS {d.off_reset_spike_windows}
 
 #ifdef __cplusplus
 }}

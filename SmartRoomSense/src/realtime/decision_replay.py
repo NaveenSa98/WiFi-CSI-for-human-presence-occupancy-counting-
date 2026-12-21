@@ -44,6 +44,7 @@ import argparse
 import itertools
 import json
 import math
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
@@ -61,6 +62,8 @@ DEFAULT_TABLE = PROJECT_ROOT / "reports" / "tables" / "replay_lodo.csv"
 TABLES_DIR = PROJECT_ROOT / "reports" / "tables"
 FIGURES_DIR = PROJECT_ROOT / "reports" / "figures"
 CONFIG_OUT = PROJECT_ROOT / "models" / "roomA" / "decision_config.json"
+# Builds a fresh decider from (config, start_on, start_s); PresenceDecider itself is the default.
+DeciderFactory = Callable[[DecisionConfig, bool, float], PresenceDecider]
 REQUIRED = ("file", "session_id", "block", "true_count", "true_presence", "activity",
             "end_s", "end_trim", "p_occupied", "count")
 
@@ -120,12 +123,13 @@ def join_blocks(windows: pd.DataFrame) -> pd.DataFrame:
     return pd.concat(parts, ignore_index=True)
 
 
-def run_decider(timeline: pd.DataFrame, config: DecisionConfig, start_on: bool) -> pd.DataFrame:
-    """Feed a timeline (``time_s``, ``p_occupied``, ``count``) to a fresh decider.
+def run_decider(timeline: pd.DataFrame, config: DecisionConfig, start_on: bool,
+                make: DeciderFactory = PresenceDecider) -> pd.DataFrame:
+    """Feed a timeline (``time_s``, ``p_occupied``, ``count``) to a fresh decider built by ``make``.
 
     Returns one row per window: device_on, vote_count, changed.
     """
-    decider = PresenceDecider(config, start_on=start_on, start_s=float(timeline["time_s"].iloc[0]))
+    decider = make(config, start_on, float(timeline["time_s"].iloc[0]))
     rows = [decider.update(t, p, c) for t, p, c in
             zip(timeline["time_s"].to_numpy(float), timeline["p_occupied"].to_numpy(float),
                 timeline["count"].to_numpy(int))]
@@ -205,8 +209,9 @@ class Tally:
         }
 
 
-def day_tally(day: pd.DataFrame, config: DecisionConfig) -> Tally:
-    """Replay one day's windows with one configuration and add up everything ``Tally`` needs."""
+def day_tally(day: pd.DataFrame, config: DecisionConfig, make: DeciderFactory = PresenceDecider) -> Tally:
+    """Replay one day's windows with one configuration (deciders built by ``make``) and add up
+    everything ``Tally`` needs."""
     occupied = day[day["true_presence"] == 1]
     empty = day[day["true_presence"] == 0]
     if occupied.empty or empty.empty:
@@ -214,7 +219,7 @@ def day_tally(day: pd.DataFrame, config: DecisionConfig) -> Tally:
     t = Tally()
 
     occ_line = join_blocks(occupied)
-    occ_run = run_decider(occ_line, config, start_on=True)
+    occ_run = run_decider(occ_line, config, start_on=True, make=make)
     off = ~occ_run["device_on"]
     still = occ_line["activity"] == "still"
     walk = occ_line["activity"] == "walk"
@@ -225,7 +230,7 @@ def day_tally(day: pd.DataFrame, config: DecisionConfig) -> Tally:
     t.false_off = int((occ_run["changed"] & off).sum())
 
     empty_line = join_blocks(empty)
-    empty_run = run_decider(empty_line, config, start_on=False)
+    empty_run = run_decider(empty_line, config, start_on=False, make=make)
     on = empty_run["device_on"]
     quiet = empty_line["activity"] == "quiet"
     fan = empty_line["activity"] == "disturbance"
@@ -243,7 +248,7 @@ def day_tally(day: pd.DataFrame, config: DecisionConfig) -> Tally:
 
     for _, block in occupied.groupby("file", sort=False):
         line = join_blocks(block)
-        delay = first_switch_delay(line, run_decider(line, config, start_on=False), to_on=True)
+        delay = first_switch_delay(line, run_decider(line, config, start_on=False, make=make), to_on=True)
         activity = block["activity"].iloc[0]
         if activity == "walk":
             t.on_delays.append(delay)
@@ -251,7 +256,8 @@ def day_tally(day: pd.DataFrame, config: DecisionConfig) -> Tally:
             t.still_on_delays.append(delay)
     for _, block in empty.groupby("file", sort=False):
         line = join_blocks(block)
-        t.off_delays.append(first_switch_delay(line, run_decider(line, config, start_on=True), to_on=False))
+        t.off_delays.append(first_switch_delay(line, run_decider(line, config, start_on=True, make=make),
+                                                to_on=False))
     return t
 
 
@@ -270,11 +276,13 @@ def choose(tallies: dict[DecisionConfig, Tally]) -> DecisionConfig:
 def _config_columns(config: DecisionConfig) -> dict[str, float]:
     """The tuned parameters of a configuration, as table columns."""
     c = asdict(config)
-    return {k: c[k] for k in ("smooth_windows", "on_threshold", "off_threshold", "on_windows", "off_hold_s")}
+    return {k: c[k] for k in ("smooth_windows", "on_threshold", "off_threshold", "on_windows", "off_hold_s",
+                              "off_reset_windows")}
 
 
-def evaluate(windows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, DecisionConfig]:
-    """Run the grid and the leave-one-day-out choice.
+def evaluate(windows: pd.DataFrame, make: DeciderFactory = PresenceDecider
+             ) -> tuple[pd.DataFrame, pd.DataFrame, DecisionConfig]:
+    """Run the grid and the leave-one-day-out choice (deciders built by ``make``).
 
     Returns (grid table pooled over all days, held-out table, configuration chosen on all days).
     The held-out table has one row per day for the raw decision and for the chosen rules, plus
@@ -285,7 +293,9 @@ def evaluate(windows: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, Decisio
         raise ValueError("need at least two days for leave-one-day-out")
     configs = grid_configs()
     raw = DecisionConfig.raw()
-    per_day = {d: {cfg: day_tally(windows[windows["session_id"] == d], cfg) for cfg in configs + [raw]}
+    per_day = {d: {cfg: day_tally(windows[windows["session_id"] == d], cfg,
+                                make if cfg != raw else PresenceDecider)
+                      for cfg in configs + [raw]}
                for d in days}
 
     def pooled(cfg: DecisionConfig, use: list[str]) -> Tally:

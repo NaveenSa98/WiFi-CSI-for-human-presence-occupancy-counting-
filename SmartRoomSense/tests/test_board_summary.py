@@ -61,7 +61,7 @@ def test_summary_totals(tmp_path: Path) -> None:
 def test_report_and_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = write_log(tmp_path)
     text = report(summarize(path))
-    assert "relay ON" in text and "39.3 %" in text                  # 27.5 of 70 s
+    assert "device (LED) ON" in text and "39.3 %" in text                 # 27.5 of 70 s
     assert newest_log(tmp_path) == path
     assert main([str(path)]) == 0
     assert "8 states, 2 lost" in capsys.readouterr().out

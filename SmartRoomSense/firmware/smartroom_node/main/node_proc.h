@@ -1,4 +1,4 @@
-/* Processing: CSI packets -> pipeline -> features -> models -> decision -> relay, on core 1. */
+/* Processing: CSI packets -> pipeline -> features -> models -> decision -> device output (LED / relay), on core 1. */
 #pragma once
 
 #include <stdbool.h>

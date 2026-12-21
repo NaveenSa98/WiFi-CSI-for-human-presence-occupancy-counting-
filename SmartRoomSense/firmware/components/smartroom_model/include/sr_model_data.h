@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define SR_MODEL_ID "roomA-0056b626"
+#define SR_MODEL_ID "roomA-4f73f546"
 
 /* Presence: LightGBM, occupied when p_occupied >= SR_PRESENCE_THRESHOLD. */
 #define SR_PRESENCE_N_FEATURES 11
@@ -33,9 +33,11 @@ extern const int32_t sr_count_classes[SR_COUNT_N_CLASSES];
 #define SR_DECISION_ON_THRESHOLD 0.6
 #define SR_DECISION_OFF_THRESHOLD 0.4
 #define SR_DECISION_ON_WINDOWS 3
-#define SR_DECISION_OFF_HOLD_S 120.0
+#define SR_DECISION_OFF_HOLD_S 90.0
 #define SR_DECISION_FAULT_AFTER_S 15.0
 #define SR_DECISION_COUNT_WINDOWS 12
+#define SR_DECISION_OFF_RESET_WINDOWS 3
+#define SR_DECISION_OFF_RESET_SPIKE_WINDOWS 2
 
 #ifdef __cplusplus
 }

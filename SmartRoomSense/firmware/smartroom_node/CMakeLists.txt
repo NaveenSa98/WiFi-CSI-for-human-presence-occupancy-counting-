@@ -1,4 +1,4 @@
-# SmartRoomSense node: on-board CSI presence detection, relay control and MQTT reporting.
+# SmartRoomSense node: on-board CSI presence detection, device output (status LED, optional relay) and MQTT reporting.
 cmake_minimum_required(VERSION 3.16)
 
 # Shared components: smartroom_model (trees + exported models) and smartroom_dsp (pipeline,

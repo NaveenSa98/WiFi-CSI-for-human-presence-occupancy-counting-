@@ -24,6 +24,8 @@ def feed(decider: PresenceDecider, ps: list[float], start: float = 2.5, count: i
     {"smooth_windows": 0}, {"on_windows": 0}, {"count_windows": 0}, {"smooth_windows": 2.0},
     {"on_windows": True}, {"on_threshold": 0.4, "off_threshold": 0.6}, {"off_threshold": 0.0},
     {"on_threshold": 1.5}, {"off_hold_s": -1.0}, {"off_hold_s": math.nan}, {"fault_after_s": 0.0},
+    {"off_reset_windows": 0}, {"off_reset_windows": 2.0},
+    {"off_reset_spike_windows": 0}, {"off_reset_spike_windows": 2.0},
 ])
 def test_config_rejects_bad_values(kwargs):
     with pytest.raises(ValueError):
@@ -78,6 +80,41 @@ def test_hysteresis_band_holds_the_state():
     cfg = DecisionConfig(smooth_windows=1, on_threshold=0.6, off_threshold=0.4, on_windows=1, off_hold_s=0.0)
     assert not any(o.device_on for o in feed(PresenceDecider(cfg), [0.5, 0.55, 0.45]))
     assert all(o.device_on for o in feed(PresenceDecider(cfg, start_on=True), [0.5, 0.55, 0.45]))
+
+
+def off_times(ps: list[float], reset_windows: int, hold_s: float = 10.0) -> list[float]:
+    """Times the device is OFF, from ON, with no smoothing, at 2.5 s steps from t = 2.5."""
+    cfg = DecisionConfig(smooth_windows=1, on_threshold=0.6, off_threshold=0.4, on_windows=1,
+                         off_hold_s=hold_s, off_reset_windows=reset_windows)
+    return [o.time_s for o in feed(PresenceDecider(cfg, start_on=True), ps) if not o.device_on]
+
+
+def test_short_unsure_blip_does_not_restart_the_timer():
+    ps = [0.1, 0.5, 0.5, 0.1, 0.1, 0.1]            # timer from t=2.5; band at 5.0 and 7.5 (run of 2 < 3)
+    assert off_times(ps, reset_windows=3) == [12.5, 15.0]       # 10 s after t=2.5
+    assert off_times(ps, reset_windows=1) == []                 # current rule: restarted at t=10.0
+
+
+def test_long_unsure_stretch_restarts_the_timer():
+    ps = [0.1, 0.5, 0.5, 0.5, 0.1, 0.1, 0.1, 0.1, 0.1]   # third band reading in a row at t=10.0
+    assert off_times(ps, reset_windows=3) == [22.5]      # restarted at t=12.5, OFF 10 s later
+
+
+def test_one_occupied_reading_alone_does_not_restart_the_timer():
+    # with off_reset_spike_windows = 2 (the default), a single occupied reading is not enough on its own
+    ps = [0.1, 0.9, 0.1, 0.1, 0.1, 0.1, 0.1]             # occupied at t=5.0; timer keeps running from t=2.5
+    assert off_times(ps, reset_windows=3) == [12.5, 15.0, 17.5]
+
+
+def test_two_consecutive_occupied_readings_restart_the_timer():
+    ps = [0.1, 0.9, 0.9, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]   # occupied at t=5.0 and t=7.5; restarted at t=7.5
+    assert off_times(ps, reset_windows=3) == [20.0, 22.5]
+
+
+def test_empty_reading_ends_the_unsure_run():
+    ps = [0.1, 0.5, 0.5, 0.1, 0.5, 0.5, 0.1]             # two runs of 2 band readings, split at t=10.0
+    assert off_times(ps, reset_windows=3, hold_s=15.0) == [17.5]   # 15 s after t=2.5
+    assert off_times(ps, reset_windows=1, hold_s=15.0) == []
 
 
 def test_zero_hold_switches_off_at_the_first_empty_window():

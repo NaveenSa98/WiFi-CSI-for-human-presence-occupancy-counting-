@@ -162,12 +162,17 @@ def decide_script(rng: np.random.Generator, cfg: DecisionConfig, start_on: bool)
                     count_windows=1), True),
     (DecisionConfig(smooth_windows=4, on_threshold=0.7, off_threshold=0.3, on_windows=2, off_hold_s=30.0,
                     fault_after_s=12.0, count_windows=5), False),
+    (DecisionConfig(smooth_windows=8, on_threshold=0.6, off_threshold=0.4, on_windows=3, off_hold_s=120.0,
+                    off_reset_windows=3), False),
+    (DecisionConfig(smooth_windows=2, on_threshold=0.6, off_threshold=0.4, on_windows=1, off_hold_s=20.0,
+                    off_reset_windows=2), True),
 ])
 def test_c_decision_matches_python(exe, tmp_path, cfg, start_on):
     rng = np.random.default_rng(cfg.smooth_windows)
     steps = decide_script(rng, cfg, start_on)
     lines = [f"config,{cfg.smooth_windows},{cfg.on_threshold!r},{cfg.off_threshold!r},{cfg.on_windows},"
-             f"{cfg.off_hold_s!r},{cfg.fault_after_s!r},{cfg.count_windows},{int(start_on)},0.0"]
+             f"{cfg.off_hold_s!r},{cfg.fault_after_s!r},{cfg.count_windows},{cfg.off_reset_windows},"
+             f"{cfg.off_reset_spike_windows},{int(start_on)},0.0"]
     lines += [",".join(repr(v) if isinstance(v, float) else str(v) for v in s) for s in steps]
     (tmp_path / "in.csv").write_text("\n".join(lines) + "\n")
     parity.run_harness(GCC, [exe, "decide", tmp_path / "in.csv", tmp_path / "out.csv"])
@@ -190,9 +195,10 @@ def test_c_decision_matches_python(exe, tmp_path, cfg, start_on):
 
 @needs_gcc
 def test_c_decision_rejects_bad_input(exe, tmp_path):
-    lines = ["config,4,0.6,0.4,2,120.0,15.0,12,0,10.0", "u,5.0,0.5,1", "u,12.5,1.5,1", "u,12.5,0.5,-1",
-             "u,15.0,0.9,1", "u,14.0,0.9,1", "config,0,0.6,0.4,2,120.0,15.0,12,0,0.0",
-             "config,4,0.4,0.6,2,120.0,15.0,12,0,0.0"]
+    lines = ["config,4,0.6,0.4,2,120.0,15.0,12,1,2,0,10.0", "u,5.0,0.5,1", "u,12.5,1.5,1", "u,12.5,0.5,-1",
+             "u,15.0,0.9,1", "u,14.0,0.9,1", "config,0,0.6,0.4,2,120.0,15.0,12,1,2,0,0.0",
+             "config,4,0.4,0.6,2,120.0,15.0,12,1,2,0,0.0", "config,4,0.6,0.4,2,120.0,15.0,12,0,2,0,0.0",
+             "config,4,0.6,0.4,2,120.0,15.0,12,1,0,0,0.0"]
     (tmp_path / "in.csv").write_text("\n".join(lines) + "\n")
     parity.run_harness(GCC, [exe, "decide", tmp_path / "in.csv", tmp_path / "out.csv"])
     out = (tmp_path / "out.csv").read_text().splitlines()
@@ -200,6 +206,12 @@ def test_c_decision_rejects_bad_input(exe, tmp_path):
     assert out[2] == "u,-1" and out[3] == "u,-1"  # p outside [0, 1], negative count
     assert out[4].startswith("u,0,") and out[5] == "u,-2"
     assert out[6] == "config,-1" and out[7] == "config,-1"
+    assert out[8] == "config,-1"                 # off_reset_windows 0
+    assert out[9] == "config,-1"                 # off_reset_spike_windows 0
+    with pytest.raises(ValueError):
+        DecisionConfig(off_reset_windows=0)
+    with pytest.raises(ValueError):
+        DecisionConfig(off_reset_spike_windows=0)
     with pytest.raises(ValueError):
         PresenceDecider(DecisionConfig(), start_s=10.0).update(5.0, 0.5, 1)
 

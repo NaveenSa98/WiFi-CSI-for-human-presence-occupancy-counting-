@@ -78,8 +78,60 @@ def _read(path: Path) -> list[dict[str, str]]:
         raise SummaryError(f"cannot read {path}: {exc}") from exc
 
 
+@dataclass(frozen=True)
+class StateSpan:
+    """One state message and the time it covers on the PC clock: [start, stop)."""
+
+    start: float
+    stop: float
+    message: dict                           # the state payload as the board sent it
+
+    @property
+    def state(self) -> str:
+        """ON, OFF or FAULT."""
+        return self.message["state"]
+
+    @property
+    def relay_on(self) -> bool:
+        """The relay is ON in ON and in FAULT (fail-safe)."""
+        return self.message["device"] == "ON"
+
+
+@dataclass
+class Session:
+    """A parsed log: the state messages used (in order), when the board went offline, and the totals."""
+
+    summary: Summary
+    states: list[tuple[float, dict]]
+    offline_at: list[float]
+    start: float
+    end: float
+
+
+def state_spans(session: Session) -> list[StateSpan]:
+    """The time each state message covers (rules in the module docstring); spans never overlap."""
+    spans = []
+    states = session.states
+    for i, (t, s) in enumerate(states):
+        nxt = states[i + 1][0] if i + 1 < len(states) else None
+        if s["state"] == "FAULT":
+            stop = nxt if nxt is not None else session.end
+            stop = min([stop] + [o for o in session.offline_at if t < o < stop])
+        elif nxt is not None and nxt - t <= GAP_S:
+            stop = nxt
+        else:
+            stop = min(t + HOP_S, session.end)
+        spans.append(StateSpan(start=t, stop=max(t, stop), message=s))
+    return spans
+
+
 def summarize(path: Path) -> Summary:
     """Totals of the log at ``path``; raises SummaryError if it is unreadable or has no rows."""
+    return read_session(path).summary
+
+
+def read_session(path: Path) -> Session:
+    """Parse the log at ``path`` and add up its totals; raises SummaryError if it is unreadable or empty."""
     rows = _read(path)
     if not rows:
         raise SummaryError(f"{path} has no messages")
@@ -116,29 +168,22 @@ def summarize(path: Path) -> Summary:
         states.append((t, s))
         prev = s
     out.states = len(states)
+    session = Session(summary=out, states=states, offline_at=offline_at, start=start, end=end)
 
-    for i, (t, s) in enumerate(states):
-        nxt = states[i + 1][0] if i + 1 < len(states) else None
-        if s["state"] == "FAULT":
-            stop = nxt if nxt is not None else end
-            stop = min([stop] + [o for o in offline_at if t < o < stop])
-        elif nxt is not None and nxt - t <= GAP_S:
-            stop = nxt
-        else:
-            stop = min(t + HOP_S, end)
-        length = max(0.0, stop - t)
-        if s["state"] == "ON":
+    spans = state_spans(session)
+    for i, span in enumerate(spans):
+        length = span.stop - span.start
+        if span.state == "ON":
             out.on_s += length
-        elif s["state"] == "FAULT":
+        elif span.state == "FAULT":
             out.fault_s += length
         else:
             out.off_s += length
         if i > 0:
-            was_on = states[i - 1][1]["device"] == "ON"
-            is_on = s["device"] == "ON"
+            was_on, is_on = spans[i - 1].relay_on, span.relay_on
             out.switched_on += (not was_on) and is_on
             out.switched_off += was_on and not is_on
-    return out
+    return session
 
 
 def _clock(seconds: float) -> str:
@@ -156,17 +201,19 @@ def report(s: Summary) -> str:
     def share(x: float) -> str:
         return f"{100 * x / s.span_s:5.1f} %" if s.span_s > 0 else "    – "
 
-    lines = [
-        f"log        {s.path}",
-        f"logged     {_clock(s.span_s)}   model {', '.join(s.model_ids) or '–'}",
-        f"relay ON   {_clock(s.relay_on_s):>16}  {share(s.relay_on_s)}   (occupied {_clock(s.on_s)}, FAULT {_clock(s.fault_s)})",
-        f"relay OFF  {_clock(s.off_s):>16}  {share(s.off_s)}",
-        f"no data    {_clock(s.no_data_s):>16}  {share(s.no_data_s)}",
-        f"switches   {s.switched_on} x ON, {s.switched_off} x OFF",
-        f"messages   {s.states} states, {s.lost} lost, {s.resent} re-sent, {s.restarts} board restarts, "
-        f"{s.rejected} rejected, {s.offline_events} offline",
+    rows = [
+        ("log", f"{s.path}"),
+        ("logged", f"{_clock(s.span_s)}   model {', '.join(s.model_ids) or '–'}"),
+        ("device (LED) ON", f"{_clock(s.relay_on_s):>16}  {share(s.relay_on_s)}   "
+                            f"(occupied {_clock(s.on_s)}, FAULT {_clock(s.fault_s)})"),
+        ("device (LED) OFF", f"{_clock(s.off_s):>16}  {share(s.off_s)}"),
+        ("no data", f"{_clock(s.no_data_s):>16}  {share(s.no_data_s)}"),
+        ("switches", f"{s.switched_on} x ON, {s.switched_off} x OFF"),
+        ("messages", f"{s.states} states, {s.lost} lost, {s.resent} re-sent, {s.restarts} board restarts, "
+                     f"{s.rejected} rejected, {s.offline_events} offline"),
     ]
-    return "\n".join(lines)
+    width = max(len(label) for label, _ in rows) + 2
+    return "\n".join(f"{label:<{width}}{value}" for label, value in rows)
 
 
 def newest_log(log_dir: Path = BOARD_LOG_DIR) -> Path:

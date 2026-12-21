@@ -1,8 +1,8 @@
 /* SmartRoomSense node: on-device CSI occupancy sensing for an energy-saving smart room.
  *
- * Start-up: relay OFF -> model check + self-test on recorded packets -> Wi-Fi -> CSI -> processing
- * task on core 1 (pipeline -> features -> models -> decision -> relay) -> router ping -> MQTT
- * reporting to the broker on the PC (node_mqtt.h). */
+ * Start-up: outputs OFF (relay, if enabled) and status LED blue -> model check + self-test on
+ * recorded packets -> Wi-Fi -> CSI -> processing task on core 1 (pipeline -> features -> models ->
+ * decision -> LED / relay) -> router ping -> MQTT reporting to the broker on the PC (node_mqtt.h). */
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -10,6 +10,7 @@
 
 #include "node_config.h"
 #include "node_csi.h"
+#include "node_led.h"
 #include "node_mqtt.h"
 #include "node_proc.h"
 #include "node_relay.h"
@@ -30,11 +31,20 @@ static void init_nvs(void)
 
 void app_main(void)
 {
+#if NODE_RELAY_ENABLED
     /* Relay first: put the pin at OFF as early as possible after reset. */
     ESP_ERROR_CHECK(node_relay_init());
 #if NODE_RELAY_SELFTEST
     ESP_ERROR_CHECK(node_relay_selftest());
 #endif
+#endif
+
+    /* Status LED: blue until the first decision. Not fatal: without it the board still senses,
+     * decides and reports over MQTT. */
+    const esp_err_t led_err = node_led_init();
+    if (led_err != ESP_OK) {
+        ESP_LOGE(TAG, "status LED unavailable: %s", esp_err_to_name(led_err));
+    }
 
     /* Before Wi-Fi, so the self-test has the CPU to itself and no packets wait meanwhile.
      * A failed self-test does not stop the board: it then keeps the device ON (fail-safe). */
