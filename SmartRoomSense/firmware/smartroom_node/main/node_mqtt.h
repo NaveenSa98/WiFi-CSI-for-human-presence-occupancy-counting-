@@ -23,6 +23,9 @@ typedef struct {
     int32_t count_raw;        /* this window's count model output (follows presence) */
     int32_t count;            /* majority-vote count, for display only */
     double count_proba[SR_COUNT_N_CLASSES];   /* raw count-model probabilities, sr_count_classes order */
+    double off_in_s;          /* ON with the empty timer running: seconds left before OFF; < 0 = not
+                               * running (published as null). Display only. */
+    double off_hold_s;        /* the decider's hold (s the empty timer must run), always published */
 } node_mqtt_state_t;
 
 /* Start the MQTT client and the publishing task. Call once, after Wi-Fi has an IP address.

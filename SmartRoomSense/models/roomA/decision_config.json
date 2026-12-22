@@ -6,12 +6,12 @@
     "smooth_windows": 8,
     "on_threshold": 0.6,
     "off_threshold": 0.4,
-    "on_windows": 3,
-    "off_hold_s": 90.0,
+    "on_windows": 2,
+    "off_hold_s": 60.0,
     "fault_after_s": 15.0,
     "count_windows": 12,
     "off_reset_windows": 3,
     "off_reset_spike_windows": 2
   },
-  "change": "2026-12-21 (user decision): off_reset_windows 1 -> 3 with off_hold_s 120 s (a 90 s hold with off_reset_windows 1 was tried first). Reason: in live Room A runs an empty room's p_smooth hovered around off_threshold 0.4 and single readings just above it kept restarting the timer, so the relay never switched OFF. Offline replay of the 4 Room A days with the other settings unchanged (src/realtime/off_rule_compare.py): strict rule 120 s: false OFF 0/h, still missed 0 %, wasted ON 30 %, OFF in 33 % of empty blocks; reset 3 at 120 s: false OFF 0/h, still missed 0 %, wasted ON 26.9 %, OFF in 50 % of empty blocks. The rule was chosen after seeing the 2026-12-21 live runs, so those runs are a pilot; later live tests are the clean evaluation. 2026-12-21 (user decision, same day): off_hold_s 120 -> 90 s; off_reset_spike_windows 1 -> 2, so a single brief spike above on_threshold no longer restarts the empty timer on its own (two occupied readings in a row are now needed; the off_reset_windows=3 band rule above is unchanged)."
+  "change": "2026-12-21 (user decision): off_reset_windows 1 -> 3 with off_hold_s 120 s (a 90 s hold with off_reset_windows 1 was tried first). Reason: in live Room A runs an empty room's p_smooth hovered around off_threshold 0.4 and single readings just above it kept restarting the timer, so the relay never switched OFF. Offline replay of the 4 Room A days with the other settings unchanged (src/realtime/off_rule_compare.py): strict rule 120 s: false OFF 0/h, still missed 0 %, wasted ON 30 %, OFF in 33 % of empty blocks; reset 3 at 120 s: false OFF 0/h, still missed 0 %, wasted ON 26.9 %, OFF in 50 % of empty blocks. The rule was chosen after seeing the 2026-12-21 live runs, so those runs are a pilot; later live tests are the clean evaluation. 2026-12-21 (user decision, same day): off_hold_s 120 -> 90 s; off_reset_spike_windows 1 -> 2, so a single brief spike above on_threshold no longer restarts the empty timer on its own (two occupied readings in a row are now needed; the off_reset_windows=3 band rule above is unchanged). 2026-12-23 (user decision, before the final live tests): on_windows 3 -> 2 (switch ON after two occupied windows in a row, ~2.5 s sooner; now the same run length that restarts the empty timer) and off_hold_s 90 -> 60 s (switch OFF 30 s sooner after the room reads empty). Both trade a little robustness (more chance of a false ON from a short spike, of a false OFF for a very still person) for faster response and less wasted ON time. Not re-tuned on data; live tests after this date use these settings. Note: running src/realtime/decision_replay.py without --no-save-config overwrites this file."
 }

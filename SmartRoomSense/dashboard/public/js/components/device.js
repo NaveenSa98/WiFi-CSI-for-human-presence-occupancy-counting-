@@ -1,5 +1,6 @@
 // Device card (board mode only): what the ESP32-S3 decided and showed on its device output (the
 // on-board status LED, standing in for the light), whether the board is online, and facts about it.
+// While the device is ON, the Auto-OFF panel shows the board's empty-timer countdown (off_in_s).
 // The output is switched by the board alone; this card only shows it.
 // Text from the board is always set with textContent (it comes over the network).
 
@@ -15,6 +16,16 @@ const TEMPLATE = `
       <span data-ref="why" class="text-xs text-neutral-400"></span>
     </div>
     <div data-ref="decided" class="text-xs text-neutral-400"></div>
+    <div data-ref="timer" class="off-timer" hidden>
+      <div class="flex items-center justify-between gap-4">
+        <span class="flex items-center gap-2 text-xs text-neutral-400">
+          <i class="ph ph-hourglass-medium text-base"></i>Auto-OFF
+        </span>
+        <span data-ref="timerValue" class="off-timer-value tabular-nums">–</span>
+      </div>
+      <div class="off-timer-bar"><div data-ref="timerBar"></div></div>
+      <div data-ref="timerNote" class="text-[11px] text-neutral-500"></div>
+    </div>
     <dl data-ref="facts" class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs"></dl>
     <div data-ref="warn" class="flex gap-3 rounded-md bg-warn-bg px-4 py-3 text-xs leading-[1.45] text-warn" role="status" hidden>
       <i class="ph ph-warning mt-px text-base"></i><span data-ref="warnText"></span>
@@ -47,6 +58,37 @@ function uptimeText(seconds) {
   if (s >= 3600) return `${Math.floor(s / 3600)} h ${pad(Math.floor((s % 3600) / 60))} min`;
   if (s >= 60) return `${Math.floor(s / 60)} min ${pad(s % 60)} s`;
   return `${s} s`;
+}
+
+/** "1:05" (minutes:seconds) of a whole number of seconds >= 0. */
+function clockText(seconds) {
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+/**
+ * Draw the Auto-OFF panel from the board's empty-timer fields (firmware with the countdown only).
+ * Shown while the device is ON: the countdown runs on from the board's off_in_s by the time since
+ * that message (age, seconds), so it ticks between the 2.5 s messages. Hidden when OFF, in FAULT,
+ * or when the firmware sends no off_hold_s.
+ */
+function renderTimer(el, device, age, stale) {
+  const hold = device.off_hold_s;
+  const show = typeof hold === "number" && hold > 0 && device.state === "ON";
+  el.panel.hidden = !show;
+  if (!show) return;
+  const running = typeof device.off_in_s === "number";
+  const left = running ? Math.max(0, device.off_in_s - (age ?? 0)) : hold;   // stale: keeps counting, dimmed
+  const shown = Math.ceil(left);
+  el.panel.toggleAttribute("data-running", running);
+  el.panel.toggleAttribute("data-soon", running && left <= 15);
+  el.panel.style.opacity = stale ? "0.5" : "1";
+  setText(el.value, clockText(shown));
+  el.bar.style.width = `${((left / hold) * 100).toFixed(1)}%`;
+  let note;
+  if (!running) note = `Room occupied · the ${Math.round(hold)} s timer starts when the room reads empty`;
+  else if (shown === 0) note = "Switching OFF at the next window";
+  else note = "No motion seen · device switches OFF unless motion returns";
+  setText(el.note, stale ? `${note} · last known` : note);
 }
 
 /** Header tag: broker / board connection. */
@@ -118,6 +160,7 @@ export function mountDevice(root, store) {
   root.insertAdjacentHTML("beforeend", TEMPLATE);
   const card = root.lastElementChild;
   const ref = (name) => card.querySelector(`[data-ref="${name}"]`);
+  const timer = { panel: ref("timer"), value: ref("timerValue"), bar: ref("timerBar"), note: ref("timerNote") };
 
   function render() {
     const state = store.get();
@@ -134,6 +177,7 @@ export function mountDevice(root, store) {
       ref("word").style.color = "var(--color-neutral-500)";
       setText(ref("why"), "waiting for the board");
       setText(ref("decided"), "");
+      timer.panel.hidden = true;
       renderFacts(ref("facts"), []);
       ref("warn").hidden = true;
       return;
@@ -149,6 +193,7 @@ export function mountDevice(root, store) {
     setText(ref("decided"), device.p_smooth === null ? "Device (LED) " + (device.device_on ? "ON" : "OFF")
       : `Device (LED) ${device.device_on ? "ON" : "OFF"} · smoothed P ${device.p_smooth.toFixed(2)} · ` +
         `count ${device.count} (vote of recent windows)`);
+    renderTimer(timer, device, age, stale);
     renderFacts(ref("facts"), facts(device, age));
 
     const text = warning(device);

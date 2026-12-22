@@ -192,6 +192,13 @@ int sr_decider_update(sr_decider_t *d, double time_s, double p_occupied, int32_t
     out->p_smooth = p_smooth;
     out->count = majority_count(d);
     out->changed = d->state != before;
+    /* Seconds left on the empty timer while ON (display only). Usually > 0: ON with an expired timer
+     * would have switched OFF above. It can be 0 only when this window switched OFF -> ON while an old
+     * timer still runs, possible only if on_windows < off_reset_spike_windows (not in the deployed
+     * config); the next empty window then switches OFF. */
+    out->off_in_s = (d->state == SR_STATE_ON && d->has_empty_since)
+                        ? fmax(0.0, cfg->off_hold_s - (time_s - d->empty_since))
+                        : -1.0;
     return SR_OK;
 }
 
@@ -214,5 +221,6 @@ int sr_decider_check(sr_decider_t *d, double now_s, sr_decision_t *out)
     out->p_smooth = 0.0;
     out->count = 0;
     out->changed = 1;
+    out->off_in_s = -1.0;                                   /* FAULT keeps the device ON: no countdown */
     return 1;
 }

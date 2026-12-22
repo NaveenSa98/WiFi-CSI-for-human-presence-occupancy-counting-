@@ -137,6 +137,56 @@ def test_parse_state_accepts_rounding_in_proba_sum() -> None:
     assert parse_state(state(proba=(0.3334, 0.3334, 0.3334))).count_proba == (0.3334, 0.3334, 0.3334)
 
 
+def test_parse_off_timer() -> None:
+    """Countdown fields of newer firmware; older messages (REAL_STATE) have neither."""
+    old = parse_state(REAL_STATE)
+    assert (old.off_in_s, old.off_hold_s) == (None, None)
+    running = parse_state(state(st="ON", p=0.2, off_in_s=47.5, off_hold_s=90.0))
+    assert (running.off_in_s, running.off_hold_s) == (47.5, 90.0)
+    idle = parse_state(state(st="ON", p=0.9, off_in_s=None, off_hold_s=90.0))
+    assert (idle.off_in_s, idle.off_hold_s) == (None, 90.0)
+    fault = parse_state(state(st="FAULT", sensor="no_stream", off_in_s=None, off_hold_s=90.0))
+    assert (fault.off_in_s, fault.off_hold_s) == (None, 90.0)
+
+
+@pytest.mark.parametrize("payload, problem", [
+    (state(st="ON", off_in_s=10.0), "sent together"),
+    (state(st="ON", off_hold_s=90.0), "sent together"),
+    (state(st="OFF", off_in_s=10.0, off_hold_s=90.0), "must be null in OFF"),
+    (state(st="FAULT", off_in_s=10.0, off_hold_s=90.0), "must be null in FAULT"),
+    (state(st="ON", off_in_s=95.0, off_hold_s=90.0), "out of range"),
+    (state(st="ON", off_in_s=-1.0, off_hold_s=90.0), "out of range"),
+    (state(st="ON", off_in_s=None, off_hold_s="90"), "finite number"),
+])
+def test_parse_off_timer_rejects(payload: bytes, problem: str) -> None:
+    with pytest.raises(PayloadError, match=problem):
+        parse_state(payload)
+
+
+def test_off_timer_reaches_device_message() -> None:
+    bridge, sent, _ = make_bridge()
+    bridge.handle(f"{PREFIX}/state", state(seq=1, st="ON", p=0.2, off_in_s=60.0, off_hold_s=90.0))
+    assert (sent[-1]["off_in_s"], sent[-1]["off_hold_s"]) == (60.0, 90.0)
+    bridge.handle(f"{PREFIX}/state", REAL_STATE)                   # older firmware: no countdown
+    assert (sent[-1]["off_in_s"], sent[-1]["off_hold_s"]) == (None, None)
+
+
+def test_window_carries_voted_count_and_its_stats() -> None:
+    """The count card's vote (count_vote + vote_stats) runs beside the per-window count (count + stats)."""
+    bridge, sent, clock = make_bridge()
+    plan = [(0, 0), (1, 0), (1, 0), (1, 1)]                         # (count_raw, count) per window
+    for i, (raw, vote) in enumerate(plan, start=1):
+        clock.t += 2.5
+        bridge.handle(f"{PREFIX}/state", state(seq=i, uptime=10.0 + 2.5 * i, p=0.7 if raw else 0.2,
+                                               count_raw=raw, count=vote))
+    last = windows(sent)[-1]
+    assert (last["count"], last["count_vote"]) == (1, 1)
+    # per window: 0,1,1,1 -> one change, run of 1 since the 2nd window (5 s); vote: 0,0,0,1 -> run 0 s
+    assert (last["stats"]["changes"], last["stats"]["same_count_s"]) == (1, 5.0)
+    assert (last["vote_stats"]["changes"], last["vote_stats"]["same_count_s"], last["vote_stats"]["peak"]) == (1, 0.0, 1)
+    assert [e.count for e in bridge.history.entries()] == [0, 1, 1, 1]   # timeline stays per window
+
+
 def test_parse_status_and_health() -> None:
     assert parse_status(b"online") is True and parse_status(b"offline") is False
     with pytest.raises(PayloadError):

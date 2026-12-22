@@ -110,6 +110,8 @@ static void apply_decision(const sr_decision_t *dec, const sr_prediction_t *pred
         .p_smooth = values ? dec->p_smooth : 0.0,
         .count_raw = values ? pred->count : 0,
         .count = values ? dec->count : 0,
+        .off_in_s = values ? dec->off_in_s : -1.0,
+        .off_hold_s = s_decider.cfg.off_hold_s,
     };                                  /* count_proba: zeros unless filled below */
     if (values) {
         for (int i = 0; i < SR_COUNT_N_CLASSES; ++i) {

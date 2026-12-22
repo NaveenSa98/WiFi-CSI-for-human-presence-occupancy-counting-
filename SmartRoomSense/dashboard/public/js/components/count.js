@@ -4,6 +4,11 @@
 // people appear as badges on the link, and the link ripples: the wave grows with the count and with
 // P(occupied), the way people disturb the channel the ESP32 measures. A dot travels along the link
 // while packets are arriving. A stale result freezes the scene.
+//
+// Which count: in board mode the number, the scene and the stats show the board's majority-vote count
+// (window message "count_vote" / "vote_stats", the same count as the device card), so the card does
+// not flicker with single windows. The probability bars and the confidence always describe the latest
+// window (their dot marks that window's count). PC mode has no vote: everything is per window.
 import { isStale } from "../status.js";
 
 const STALE_WINDOW_S = 6;                        // as the presence card
@@ -30,6 +35,7 @@ const TEMPLATE = `
         <span class="kicker">PEOPLE COUNT</span>
         <span data-ref="stale" class="tag tag-outline" hidden>Stale</span>
       </div>
+      <span data-ref="basis" class="text-[11px] text-neutral-500" hidden>Vote of recent windows (as the device)</span>
       <div class="flex flex-wrap items-center gap-6">
         <div class="flex h-[64px] min-w-[56px] items-center">
           <span data-ref="num" class="count-num tabular-nums">–</span>
@@ -53,7 +59,7 @@ const TEMPLATE = `
       </div>
     </div>
     <div class="flex min-w-[260px] grow flex-col gap-3">
-      <span class="kicker">COUNT PROBABILITY</span>
+      <span data-ref="barsTitle" class="kicker">COUNT PROBABILITY</span>
       <div data-ref="bars" class="flex flex-col gap-3"
            title="The filled bar is the highest probability; the dot marks the model's decision. Near the presence threshold these can differ.">
         ${LABELS.map((label, i) => `
@@ -164,6 +170,18 @@ class RoomScene {
   }
 }
 
+/**
+ * The count the card shows for a window message, with its statistics: the board's vote
+ * (count_vote + vote_stats, board mode) when the message has it, else the window's own count + stats.
+ * Returns {count, stats, voted}.
+ */
+export function displayedCount(last) {
+  if (typeof last.count_vote === "number" && last.vote_stats) {
+    return { count: last.count_vote, stats: last.vote_stats, voted: true };
+  }
+  return { count: last.count, stats: last.stats, voted: false };
+}
+
 /** Render the people count card into `root` (appended) and keep it in sync with state.last. */
 export function mountCount(root, store) {
   root.insertAdjacentHTML("beforeend", TEMPLATE);
@@ -206,7 +224,12 @@ export function mountCount(root, store) {
       return;
     }
 
-    const { count, count_probs: probs, stats } = last;
+    const { count_probs: probs } = last;
+    const windowCount = last.count;              // this window's count: the bars' dot and the confidence
+    const { count, stats, voted } = displayedCount(last);
+    ref("basis").hidden = !voted;
+    ref("barsTitle").textContent = voted ? "COUNT PROBABILITY · LATEST WINDOW" : "COUNT PROBABILITY";
+    statLabel("confidence").textContent = voted ? "Window confidence" : "Confidence";
     if (count !== shownCount) {                  // pop the number on a change
       num.textContent = String(count);
       num.classList.remove("pop");
@@ -216,16 +239,16 @@ export function mountCount(root, store) {
     }
     num.toggleAttribute("data-occupied", count > 0);
     // The filled/highlighted bar is the largest probability, which is usually but not always the
-    // model's decision (`count`): near the presence threshold the two can differ (see
-    // history.count_probabilities). The dot marks the decision regardless of which bar is tallest.
+    // model's decision for this window (`windowCount`): near the presence threshold the two can differ
+    // (see history.count_probabilities). The dot marks the decision regardless of which bar is tallest.
     const topIdx = probs.indexOf(Math.max(...probs));
     bars.forEach((bar, i) => {
       bar.toggleAttribute("data-top", i === topIdx);
-      bar.toggleAttribute("data-decision", i === count);
+      bar.toggleAttribute("data-decision", i === windowCount);
       bar.querySelector(".prob-bar > div").style.width = `${(probs[i] * 100).toFixed(0)}%`;
       bar.querySelector("[data-ref=v]").textContent = `${(probs[i] * 100).toFixed(1)}%`;
     });
-    stat("confidence").textContent = `${Math.round(probs[count] * 100)}%`;
+    stat("confidence").textContent = `${Math.round(probs[windowCount] * 100)}%`;
     stat("same").textContent = duration(stats.same_count_s);
     stat("changes").textContent = String(stats.changes);
     stat("peak").textContent = String(stats.peak);

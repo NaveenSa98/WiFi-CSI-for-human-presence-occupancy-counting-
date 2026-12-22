@@ -114,28 +114,34 @@ static const char *sensor_name(sr_state_t state)
     return state == SR_STATE_FAULT ? "no_stream" : "ok";
 }
 
-/* JSON for <prefix>/state. Values that do not exist in FAULT are null.
- * Returns the length, or -1 if the buffer was too small. */
+/* JSON for <prefix>/state. Values that do not exist in FAULT are null; off_in_s is null unless the
+ * empty timer is running while ON. Returns the length, or -1 if the buffer was too small. */
 static int format_state(char *buf, size_t size, uint32_t seq, const node_mqtt_state_t *s)
 {
+    char off_in[16] = "null";
+    if (s->has_values && s->off_in_s >= 0.0) {
+        snprintf(off_in, sizeof(off_in), "%.1f", s->off_in_s);   /* <= off_hold_s: always fits */
+    }
     int n;
     if (s->has_values) {
         n = snprintf(buf, size,
                      "{\"seq\":%" PRIu32 ",\"presence\":%s,\"p_occupied\":%.4f,\"p_smooth\":%.4f,"
                      "\"count\":%" PRId32 ",\"count_raw\":%" PRId32 ",\"count_proba\":[%.4f,%.4f,%.4f],"
                      "\"state\":\"%s\",\"device\":\"%s\","
-                     "\"sensor\":\"%s\",\"model_id\":\"%s\",\"uptime_s\":%.1f}",
+                     "\"sensor\":\"%s\",\"model_id\":\"%s\",\"uptime_s\":%.1f,"
+                     "\"off_in_s\":%s,\"off_hold_s\":%.1f}",
                      seq, s->state == SR_STATE_ON ? "true" : "false", s->p_occupied, s->p_smooth,
                      s->count, s->count_raw, s->count_proba[0], s->count_proba[1], s->count_proba[2],
                      state_name(s->state), s->device_on ? "ON" : "OFF",
-                     sensor_name(s->state), SR_MODEL_ID, s->uptime_s);
+                     sensor_name(s->state), SR_MODEL_ID, s->uptime_s, off_in, s->off_hold_s);
     } else {
         n = snprintf(buf, size,
                      "{\"seq\":%" PRIu32 ",\"presence\":null,\"p_occupied\":null,\"p_smooth\":null,"
                      "\"count\":null,\"count_raw\":null,\"count_proba\":null,\"state\":\"%s\",\"device\":\"%s\","
-                     "\"sensor\":\"%s\",\"model_id\":\"%s\",\"uptime_s\":%.1f}",
+                     "\"sensor\":\"%s\",\"model_id\":\"%s\",\"uptime_s\":%.1f,"
+                     "\"off_in_s\":null,\"off_hold_s\":%.1f}",
                      seq, state_name(s->state), s->device_on ? "ON" : "OFF",
-                     sensor_name(s->state), SR_MODEL_ID, s->uptime_s);
+                     sensor_name(s->state), SR_MODEL_ID, s->uptime_s, s->off_hold_s);
     }
     return (n < 0 || (size_t)n >= size) ? -1 : n;
 }

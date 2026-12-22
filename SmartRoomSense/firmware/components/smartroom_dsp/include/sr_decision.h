@@ -48,6 +48,10 @@ typedef struct {
     double p_smooth;
     int32_t count;                   /* majority-vote count */
     int changed;                     /* 1 if the state changed at this step */
+    double off_in_s;                 /* ON with the empty timer running: seconds left before OFF (>= 0);
+                                      * otherwise -1. Display only (the dashboard countdown): it is read
+                                      * from the decider, never feeds the state, and is not part of
+                                      * decision.py's Decision. */
 } sr_decision_t;
 
 /* Decider state. Internal fields: use the functions below. */

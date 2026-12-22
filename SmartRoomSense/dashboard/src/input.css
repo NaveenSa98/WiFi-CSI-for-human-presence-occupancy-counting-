@@ -110,7 +110,7 @@
   .tag-accent { background: var(--color-accent-800); color: var(--color-accent-100); }
   .tag-outline { border: 1px solid var(--color-accent); color: var(--color-accent); }
 
-  /* presence card: the card's data-state is "waiting" | "empty" | "occupied" */
+  /* presence card: the card's data-state is "waiting" | "empty" | "occupied" | "fault" (board FAULT) */
   .presence-glow {
     background: radial-gradient(420px 260px at 8% 50%, rgb(145 132 217 / 0.06), transparent 70%);
     transition: background 0.6s;
@@ -118,18 +118,100 @@
   [data-state="occupied"] .presence-glow {
     background: radial-gradient(420px 260px at 8% 50%, rgb(145 132 217 / 0.22), transparent 70%);
   }
-  .presence-ring { border: 2px solid var(--color-neutral-600); border-radius: 9999px; }
-  [data-state="occupied"] .presence-ring { border-color: var(--color-accent); }
-  [data-state="occupied"]:not([data-stale]) .presence-ring { animation: ring-out 1.8s ease-out infinite; }
-  [data-state="occupied"] .presence-ring-b { animation-delay: 0.9s; }
-  .presence-arc { stroke: var(--color-neutral-600); transition: stroke-dasharray 0.6s ease, stroke 0.4s; }
-  [data-state="occupied"] .presence-arc { stroke: var(--color-accent); }
+  /* room scene (components/presence.js SCENE; numbers are its viewBox units). --wave-p is one wave's
+     trip from the router to the ESP32; three waves are a third of it apart, so the ESP32's LED and the
+     person's echo use --wave-p / 3 and stay in step with the arrivals (all wave motion is linear). */
+  .pscene { --wave-p: 4.8s; --wave-color: var(--color-neutral-400); --led-color: var(--color-ok); transition: opacity 0.4s; }
+  [data-state="occupied"] .pscene { --wave-p: 3s; --wave-color: var(--color-accent-400); --led-color: var(--color-accent-300); }
+  [data-stale] .pscene { opacity: 0.55; }
+  [data-stale] .pscene * { animation-play-state: paused !important; }
+  .pscene-frame { fill: none; stroke: var(--color-neutral-800); stroke-width: 1.5; }
+  .pscene-dot { fill: var(--color-neutral-800); }
+  .pscene-floor { stroke: var(--color-neutral-700); stroke-width: 1.5; }
+  .pscene-wave, .pscene-echo, .pscene-burst, .pscene-pool { transform-box: view-box; }
+
+  /* waves: grow from the router (30, 92) until they reach the ESP32 (scale 1 = radius 260) */
+  .pscene-wave {
+    fill: none; stroke: var(--wave-color); stroke-width: 1.6; stroke-linecap: round;
+    vector-effect: non-scaling-stroke; transform-origin: 30px 92px; opacity: 0; transition: stroke 0.6s;
+  }
+  :is([data-state="empty"], [data-state="occupied"]) .pscene-wave { animation: pscene-wave var(--wave-p) linear infinite; }
+  .pscene-wave-2 { animation-delay: calc(var(--wave-p) / -3) !important; }
+  .pscene-wave-3 { animation-delay: calc(var(--wave-p) * -2 / 3) !important; }
+
+  /* ESP32 LED: blinks as each wave arrives (at ~87 % of its cycle), green = signal, purple = disturbed */
+  .pscene-led { fill: var(--color-neutral-700); opacity: 0.6; }
+  :is([data-state="empty"], [data-state="occupied"]) .pscene-led {
+    fill: var(--led-color); animation: pscene-led calc(var(--wave-p) / 3) linear infinite;
+  }
+
+  /* router / ESP32 marks: HTML icons over (30, 92) and (290, 92) */
+  .pscene-mark {
+    position: absolute; top: 46%; translate: -50% -50%; display: flex; flex-direction: column; align-items: center;
+    color: var(--color-neutral-500); transition: color 0.5s;
+  }
+  .pscene-mark i { font-size: 22px; }
+  .pscene-mark span { font-size: 9px; line-height: 1; }
+  [data-state="occupied"] .pscene-esp { color: var(--color-accent-300); }
+  [data-state="waiting"] .pscene-mark { color: var(--color-neutral-700); }
+  [data-state="fault"] .pscene-mark { color: var(--color-warn); }
+
+  /* the router -> ESP32 link drawn only when no waves run: dim dashes (waiting), amber broken (FAULT) */
+  .pscene-link { stroke: var(--color-neutral-700); stroke-width: 1.5; stroke-dasharray: 4 6; opacity: 0; }
+  [data-state="waiting"] .pscene-link { opacity: 1; }
+  [data-state="fault"] .pscene-link { opacity: 1; stroke: var(--color-warn); stroke-dasharray: 80 56 80; }
+
+  /* occupied: a light pool under the person, an echo ring each time a wave reaches them (~12 % into a
+     wave's trip after the previous wave, hence the delay), and one burst when the room becomes occupied */
+  .pscene-pool { transform-origin: 160px 176px; opacity: 0; transition: opacity 0.6s; }
+  [data-state="occupied"] .pscene-pool { opacity: 1; animation: pscene-pool 3s ease-in-out infinite; }
+  .pscene-echo {
+    fill: none; stroke: var(--color-accent-300); stroke-width: 1.5; vector-effect: non-scaling-stroke;
+    transform-origin: 160px 124px; opacity: 0;
+  }
+  [data-state="occupied"] .pscene-echo {
+    animation: pscene-echo calc(var(--wave-p) / 3) ease-out calc(var(--wave-p) * 0.12) infinite;
+  }
+  .pscene-burst {
+    fill: none; stroke: var(--color-accent-200); stroke-width: 3; vector-effect: non-scaling-stroke;
+    transform-origin: 160px 124px; opacity: 0;
+  }
+  [data-state="occupied"][data-burst] .pscene-burst { animation: pscene-burst 1.2s cubic-bezier(0.15, 0.7, 0.3, 1) 1; }
+
+  /* walking figure (components/presence.js WALKER), standing on the scene's floor in the middle of the
+     room; its limb groups rotate about their joints, in the figure's own viewBox units */
+  .pscene .walker {
+    position: absolute; left: 50%; bottom: 7.3%; height: 50%; width: auto; translate: -50% 0;
+    overflow: visible; opacity: 0; transform: scale(0.85); transform-origin: 50% 100%;
+    transition: opacity 0.4s, transform 0.5s cubic-bezier(0.2, 1.4, 0.4, 1);
+  }
+  [data-state="occupied"] .pscene .walker {
+    opacity: 1; transform: scale(1); filter: drop-shadow(0 0 6px rgb(145 132 217 / 0.55));
+  }
+  .walker line { stroke: var(--color-accent-200); stroke-width: 4.5; stroke-linecap: round; }
+  .walker .walk-head { fill: var(--color-accent-200); }
+  .walker .walk-far { opacity: 0.45; }
+  .walker .walk-ground { stroke: var(--color-neutral-600); stroke-width: 1.5; stroke-dasharray: 6 6; }
+  .walker g, .walker .walk-ground { transform-box: view-box; }
+  .walk-body { animation: walk-bob 1.1s ease-in-out infinite; animation-play-state: paused; }
+  .walk-thigh { transform-origin: 32px 52px; animation: walk-thigh 1.1s ease-in-out infinite; animation-play-state: paused; }
+  .walk-shin { transform-origin: 32px 70px; animation: walk-shin 1.1s linear infinite; animation-play-state: paused; }
+  .walk-arm { transform-origin: 32px 27px; animation: walk-arm 1.1s ease-in-out infinite; animation-play-state: paused; }
+  .walker .walk-ground { animation: walk-ground 0.55s linear infinite; animation-play-state: paused; }
+  .walker .walk-b { animation-delay: -0.55s; }    /* far side: half a stride behind */
+  [data-state="occupied"]:not([data-stale]) .walker :is(.walk-body, .walk-thigh, .walk-shin, .walk-arm, .walk-ground) {
+    animation-play-state: running;
+  }
+
   .presence-word {
     font-size: 52px; font-weight: 500; line-height: 1.2; padding: 2px 0; letter-spacing: 0.02em;
     color: var(--color-neutral-300);
   }
-  [data-state="occupied"] .presence-word { color: var(--color-accent-300); }
+  [data-state="occupied"] .presence-word { color: var(--color-accent-300); text-shadow: 0 0 28px rgb(145 132 217 / 0.45); }
   [data-state="waiting"] .presence-word { color: var(--color-neutral-600); }
+  .presence-word.word-in { animation: word-in 0.6s cubic-bezier(0.2, 0.8, 0.3, 1); }
+  /* board FAULT: device kept ON as a fail-safe, room unknown; no waves, no person, amber broken link */
+  [data-state="fault"] .presence-word { color: var(--color-warn); }
 
   /* people count card: the card's data-stale marks a held (not live) result */
   .count-num { display: inline-block; font-size: 64px; font-weight: 500; line-height: 1; color: var(--color-neutral-300); }
@@ -158,6 +240,22 @@
   .scene-person[data-on]:not([data-frozen])::after { animation: ring-out 2.4s ease-out infinite; }
   .scene-person[data-on]:not([data-frozen]) i { animation: bob 2.4s ease-in-out infinite; }
   .scene-person + .scene-person::after, .scene-person + .scene-person i { animation-delay: 1.2s !important; }
+
+  /* device card: Auto-OFF countdown (components/device.js). data-running = the empty timer runs,
+     data-soon = 15 s or less left */
+  .off-timer {
+    display: flex; flex-direction: column; gap: 8.4px; padding: 11.2px; border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--color-bg) 55%, transparent); transition: opacity 0.3s;
+  }
+  .off-timer-value { font-size: 26px; font-weight: 500; line-height: 1; color: var(--color-neutral-600); }
+  .off-timer[data-running] .off-timer-value { color: var(--color-accent-300); }
+  .off-timer[data-soon] .off-timer-value { color: var(--color-warn); }
+  .off-timer-bar { height: 6px; border-radius: 3px; background: var(--color-neutral-800); overflow: hidden; }
+  .off-timer-bar > div {
+    height: 100%; border-radius: 3px; background: var(--color-neutral-700); transition: width 1s linear;
+  }
+  .off-timer[data-running] .off-timer-bar > div { background: var(--color-accent); }
+  .off-timer[data-soon] .off-timer-bar > div { background: var(--color-warn); }
 
   /* forms (Nocturne .field / .input) */
   .field-label { display: block; margin-bottom: 5px; font-size: 12px; color: color-mix(in srgb, var(--color-text) 70%, transparent); }
@@ -225,7 +323,13 @@
   .cmp-confusion td.cmp-diag { color: var(--color-accent-300); }
 
   @media (prefers-reduced-motion: reduce) {
-    [data-state="occupied"] .presence-ring { animation: none; }
+    /* room scene: three still waves part-way across, no blinking, echo or burst */
+    .pscene *, .presence-word.word-in { animation: none !important; }
+    :is([data-state="empty"], [data-state="occupied"]) .pscene-wave { opacity: 0.45; }
+    :is([data-state="empty"], [data-state="occupied"]) .pscene-wave { transform: scale(0.35); }
+    :is([data-state="empty"], [data-state="occupied"]) .pscene-wave-2 { transform: scale(0.62); }
+    :is([data-state="empty"], [data-state="occupied"]) .pscene-wave-3 { transform: scale(0.9); }
+    :is([data-state="empty"], [data-state="occupied"]) .pscene-led { opacity: 1; }
     .count-num.pop, .scene-person::after, .scene-person i { animation: none !important; }
     .cal-tick.pop, .cal-step[data-status="recording"] .cal-step-dot { animation: none; }
     .cal-busy-bar > div { animation: none; left: 0; width: 100%; opacity: 0.6; }
@@ -239,6 +343,59 @@
 @keyframes busy-slide {
   0% { left: -35%; }
   100% { left: 100%; }
+}
+/* presence card room scene. A wave's transform is set only at 0 % and 100 %, so with linear timing its
+   radius grows evenly: it reaches the person (scale ~0.52) at ~45 % and the ESP32 (scale 1) at ~96 %. */
+@keyframes pscene-wave {
+  0% { transform: scale(0.08); opacity: 0; }
+  8% { opacity: 0.95; }
+  92% { opacity: 0.8; }
+  100% { transform: scale(1.04); opacity: 0; }
+}
+@keyframes pscene-led {
+  0%, 78% { opacity: 0.3; }
+  88% { opacity: 1; }
+  100% { opacity: 0.3; }
+}
+@keyframes pscene-echo {
+  0% { transform: scale(0.35); opacity: 0.9; }
+  100% { transform: scale(1.7); opacity: 0; }
+}
+@keyframes pscene-burst {
+  0% { transform: scale(0.2); opacity: 1; }
+  100% { transform: scale(2.6); opacity: 0; }
+}
+@keyframes pscene-pool {
+  0%, 100% { transform: scale(1); opacity: 0.85; }
+  50% { transform: scale(1.12); opacity: 1; }
+}
+@keyframes word-in {
+  0% { opacity: 0; transform: translateY(10px); filter: blur(6px); letter-spacing: 0.12em; }
+  100% { opacity: 1; transform: translateY(0); filter: blur(0); letter-spacing: 0.02em; }
+}
+/* walking gait, one stride = 1.1 s. SVG rotate: negative swings a hanging limb forward (+x, facing right).
+   Thigh: forward at 0 %, back at 50 %. Shin: knee nearly straight in stance, bends most mid-swing (~72 %).
+   Arm: opposite to the leg on its side. Body: highest at mid-stance of each step (25 %, 75 %). */
+@keyframes walk-thigh {
+  0%, 100% { transform: rotate(-24deg); }
+  50% { transform: rotate(24deg); }
+}
+@keyframes walk-shin {
+  0%, 100% { transform: rotate(0deg); }
+  50% { transform: rotate(10deg); }
+  72% { transform: rotate(55deg); }
+  90% { transform: rotate(12deg); }
+}
+@keyframes walk-arm {
+  0%, 100% { transform: rotate(20deg); }
+  50% { transform: rotate(-20deg); }
+}
+@keyframes walk-bob {
+  0%, 50%, 100% { transform: translateY(1px); }
+  25%, 75% { transform: translateY(-1.2px); }
+}
+@keyframes walk-ground {
+  to { stroke-dashoffset: 12; }
 }
 @keyframes bob {
   0%, 100% { transform: translateY(0); }

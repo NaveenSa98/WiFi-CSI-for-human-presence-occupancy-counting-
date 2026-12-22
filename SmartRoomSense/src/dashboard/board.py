@@ -6,7 +6,9 @@ The board (firmware/smartroom_node, node_mqtt.c) publishes under one topic prefi
     state   one per window (~2.5 s): {"seq", "presence", "p_occupied", "p_smooth", "count",
             "count_raw", "count_proba": [p0, p1, p2], "state": "OFF"|"ON"|"FAULT",
             "device": "ON"|"OFF", "sensor": "ok"|"no_stream"|"model_failed", "model_id",
-            "uptime_s"}. In FAULT the six model values are null.
+            "uptime_s", "off_in_s", "off_hold_s"}. In FAULT the six model values are null.
+            off_in_s: seconds left on the board's empty (OFF) timer while ON, else null;
+            off_hold_s: the board's hold. Firmware before the countdown sends neither (both None here).
     status  "online" / "offline" (retained; "offline" is the board's last will, published by the
             broker ~15 s after the board falls silent).
     health  every 30 s: board resources and running totals (uptime_s, csi_router, rssi, heap, ...).
@@ -16,9 +18,11 @@ The bridge turns these into dashboard messages (handed to ``publish``):
     window  the same shape as engine.py, for each new state message that has model values, so the
             presence, count and timeline cards work unchanged. "count" is the board's per-window
             count (count_raw); "occupied" is count_raw > 0, exact because the board's count follows
-            presence. "ts" is the PC's receive time.
+            presence. "ts" is the PC's receive time. Board mode adds "count_vote" (the board's
+            majority-vote count, the one the count card shows) and "vote_stats" (the "stats" of the
+            voted counts); "stats" and the timeline stay per window.
     device  {"type": "device", "ts", "broker_connected", "online", "state", "device_on",
-             "presence", "p_smooth", "count" (majority vote), "sensor", "model_id",
+             "presence", "p_smooth", "count" (majority vote), "off_in_s", "off_hold_s", "sensor", "model_id",
              "expected_model_id", "model_match", "seq", "uptime_s", "state_ts", "lost_messages",
              "duplicates", "reboots", "bad_messages", "pps", "health"} after every board message
              and connection change.
@@ -151,11 +155,33 @@ class BoardState:
     count: int | None = None              # majority vote (display)
     count_raw: int | None = None          # this window's count
     count_proba: tuple[float, float, float] | None = None
+    off_in_s: float | None = None         # seconds left before OFF while the empty timer runs (ON only)
+    off_hold_s: float | None = None       # the board's hold; None = firmware without the countdown
 
     @property
     def has_values(self) -> bool:
         """True unless FAULT (then the board sends no model values)."""
         return self.p_occupied is not None
+
+
+def _off_timer(obj: dict[str, Any], state: str) -> tuple[float | None, float | None]:
+    """(off_in_s, off_hold_s) of a state message; (None, None) from firmware without the countdown.
+
+    The two keys come together. off_in_s is null unless the state is ON with the empty timer
+    running, and then lies in [0, off_hold_s].
+    """
+    has_left, has_hold = "off_in_s" in obj, "off_hold_s" in obj
+    if not has_left and not has_hold:
+        return None, None
+    if has_left != has_hold:
+        raise PayloadError("'off_in_s' and 'off_hold_s' must be sent together")
+    hold = _number(obj["off_hold_s"], "off_hold_s", 0.0)
+    left = obj["off_in_s"]
+    if left is None:
+        return None, hold
+    if state != "ON":
+        raise PayloadError(f"'off_in_s' must be null in {state}")
+    return _number(left, "off_in_s", 0.0, hold), hold
 
 
 def parse_state(payload: bytes) -> BoardState:
@@ -169,8 +195,9 @@ def parse_state(payload: bytes) -> BoardState:
     if not isinstance(model_id, str) or not model_id:
         raise PayloadError(f"'model_id' must be a non-empty string, got {model_id!r}")
     uptime_s = _number(_field(obj, "uptime_s"), "uptime_s", 0.0)
+    off_in_s, off_hold_s = _off_timer(obj, state)
     common = dict(seq=seq, state=state, device_on=device_on, sensor=sensor, model_id=model_id,
-                  uptime_s=uptime_s)
+                  uptime_s=uptime_s, off_in_s=off_in_s, off_hold_s=off_hold_s)
 
     if state == "FAULT":
         for key in VALUE_KEYS:
@@ -260,7 +287,8 @@ class BoardBridge:
         self._monotonic = monotonic
         self._client: mqtt.Client | None = None
 
-        self.history = CountHistory()
+        self.history = CountHistory()                  # per-window counts (timeline, /api/history)
+        self._vote_history = CountHistory()            # the board's voted counts (count card statistics)
         self.last_message: Message | None = None      # latest window message (for /api/state)
         self.error: str | None = None                 # set if the bridge itself fails
         self.ended = False                            # a live board never "ends"
@@ -407,7 +435,8 @@ class BoardBridge:
                     self._device_log.popleft()
 
         if new and s.has_values:
-            assert s.p_occupied is not None and s.count_raw is not None and s.count_proba is not None
+            assert (s.p_occupied is not None and s.count_raw is not None and s.count_proba is not None
+                    and s.count is not None)
             window: Message = {
                 "type": "window",
                 "ts": ts_ms,
@@ -417,6 +446,8 @@ class BoardBridge:
                 "count_proba": list(s.count_proba),
                 "count_probs": count_probabilities(s.p_occupied, s.count_proba),
                 "stats": self.history.add(ts_ms, s.count_raw, s.p_occupied),
+                "count_vote": s.count,
+                "vote_stats": self._vote_history.add(ts_ms, s.count, s.p_occupied),
             }
             self.last_message = window
             self._publish(window)
@@ -475,6 +506,8 @@ class BoardBridge:
                 "presence": s.presence if s else None,
                 "p_smooth": s.p_smooth if s else None,
                 "count": s.count if s else None,
+                "off_in_s": s.off_in_s if s else None,
+                "off_hold_s": s.off_hold_s if s else None,
                 "sensor": s.sensor if s else None,
                 "model_id": model_id,
                 "expected_model_id": self.expected_model_id,
