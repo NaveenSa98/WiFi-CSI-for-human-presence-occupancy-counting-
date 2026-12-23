@@ -8,7 +8,6 @@ A small ESP32-S3 board measures these changes, decides **on the board itself** w
 the room is occupied, and switches a device **ON** when someone is present and **OFF**
 after the room has stayed empty for a while. A web dashboard shows the result live.
 
-> MSc capstone project (Data Science and Artificial Intelligence, University of Moratuwa).
 
 ---
 
@@ -199,6 +198,4 @@ uv run pytest
 
 ## Acknowledgements
 
-Built on Espressif's [ESP-CSI](https://github.com/espressif/esp-csi) examples. The
-[WiCount](https://huggingface.co/datasets/RS2002/WiCount) dataset was used to test the
-pipeline at the start of the project.
+Built on Espressif's [ESP-CSI](https://github.com/espressif/esp-csi) examples.
