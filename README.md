@@ -87,6 +87,7 @@ test on the 4th) and a **separate room** (Room B).
 | Wrong OFF while people present, per hour: without → with | 112 → **2.6** |
 | Time per window on the ESP32-S3 | **258 ms** (one window every 2.5 s) |
 | C code on the board vs Python | same decisions on **all 3,143** test windows |
+| **Live tests on the board** (32 min, base model) | ON 16–21 s after someone walks in, OFF ~80 s after the room empties, **0 false OFF, 0 false ON** |
 
 ![Model results](assets/model_results.png)
 
