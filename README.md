@@ -2,12 +2,11 @@
 
 **Camera-free human presence detection with Wi-Fi signals, running entirely on an ESP32-S3.**
 
-SmartRoomSense watches a room through the Wi-Fi signal of an ordinary home router.
+SmartRoomSense monitors a room through the Wi-Fi signal of a typical home router.
 When people move or sit in the room, they change how the Wi-Fi signal travels.
 A small ESP32-S3 board measures these changes, decides **on the board itself** whether
 the room is occupied, and switches a device **ON** when someone is present and **OFF**
 after the room has stayed empty for a while. A web dashboard shows the result live.
-
 
 ---
 
@@ -200,3 +199,4 @@ uv run pytest
 ## Acknowledgements
 
 Built on Espressif's [ESP-CSI](https://github.com/espressif/esp-csi) examples.
+
